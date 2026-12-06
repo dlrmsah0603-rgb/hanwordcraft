@@ -63,6 +63,20 @@ fn doc_extension_dispatches_to_docbin() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hwp_and_hwpx_extensions_dispatch_to_hwp_adapter() {
+    for name in ["x.hwp", "x.hwpx"] {
+        assert!(crate::io::open_bytes(name, &[0u8; 64]).is_err(), "{name} should fail");
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../rhwp_original/saved");
+    for name in ["111exam_social.hwp", "s-hwpx-02.hwpx"] {
+        let bytes = std::fs::read(root.join(name)).unwrap();
+        let doc = crate::io::open_bytes(name, &bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!doc.plain_text(StoryRef::Body).trim().is_empty(), "{name} should have body text");
+    }
+}
+
 #[test]
 fn encrypted_doc_asks_for_a_password_and_rejects_a_wrong_one() {
     // #1079: a Word 97-2003 file with the encryption flag and an RC4 header whose verifier does

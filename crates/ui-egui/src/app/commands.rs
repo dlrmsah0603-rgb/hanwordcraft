@@ -230,6 +230,13 @@ impl WordApp {
             }
             return r;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(r) = self.hwp_intercept_command(id, &params) {
+            if let Err(e) = &r {
+                self.status(e.clone());
+            }
+            return r;
+        }
         // Web: saving and exporting become downloads.
         if self.browser_saves() && matches!(id, "file.save" | "file.saveAs" | "file.exportPdf" | "file.exportPng") {
             let name = params.get("path").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| self.web_save_name(id));
@@ -354,6 +361,10 @@ impl WordApp {
             // Older copies remain available through File > Recover.
             self.recovery_seen = true;
             self.sync_document();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if r.is_ok() && id == "file.open" {
+            self.attach_hwp_session_after_open(&params);
         }
         if let Ok(v) = &r {
             self.note_file_on_disk(id, &params, v);

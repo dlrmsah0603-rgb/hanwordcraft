@@ -73,6 +73,10 @@ fn item(ui: &mut Ui, text: String, tip: Option<String>) -> ButtonOutput {
 
 /// The page in view (#3880), as the scrollbar's tip names it.
 fn page_in_view(app: &mut WordApp) -> (usize, usize) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(status) = app.hwp_page_status() {
+        return status;
+    }
     let l = app.session.layout();
     let last = l.pages.len().saturating_sub(1);
     let page = if let Some(p) = app.canvas.viewed_page {

@@ -108,6 +108,8 @@ pub use file_dialogs::open_filters;
 pub mod agents;
 mod announce;
 mod app;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hwp_editor;
 mod services;
 mod state;
 
@@ -588,6 +590,9 @@ pub struct WordApp {
     pub(crate) print: print_page::PrintPage,
     /// The target of each open More Colors dialog, by its dialog key.
     pub(crate) more_colors: std::collections::HashMap<String, colors::Target>,
+    /// Native `rhwp::DocumentCore` editor sessions, keyed by `Session::document_id()`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) hwp_sessions: std::collections::HashMap<u64, hwp_editor::HwpEditorState>,
 }
 
 /// Every `.rs` file under `dir`, subdirectories included, in a fixed order: tests that scan the

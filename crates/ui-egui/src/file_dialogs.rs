@@ -20,8 +20,31 @@ const MAX_FONTS_PER_PICK: usize = 2000;
 
 /// Picture suffixes shared by native/web choosers, drop dispatch and copied-file paste.
 pub const PICTURES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "wmf", "emf"];
-const DOCUMENTS: &[&str] =
-    &["docx", "docm", "dotx", "dotm", "doc", "dot", "odt", "ott", "fodt", "rtf", "txt", "md", "html", "htm", "mht", "mhtml", "tex", "json", "xml"];
+const DOCUMENTS: &[&str] = &[
+    "docx",
+    "docm",
+    "dotx",
+    "dotm",
+    "doc",
+    "dot",
+    #[cfg(not(target_arch = "wasm32"))]
+    "hwp",
+    #[cfg(not(target_arch = "wasm32"))]
+    "hwpx",
+    "odt",
+    "ott",
+    "fodt",
+    "rtf",
+    "txt",
+    "md",
+    "html",
+    "htm",
+    "mht",
+    "mhtml",
+    "tex",
+    "json",
+    "xml",
+];
 
 /// The file types Open offers, as (label, extensions; `*` is any file): pictures for Insert/Change
 /// Picture, recipient lists for Select Recipients › Use an Existing List…, documents otherwise.
@@ -74,6 +97,12 @@ pub(crate) enum AfterPick {
     /// document through Manage Sources (#2640).
     #[cfg(not(target_arch = "wasm32"))]
     Sources,
+    /// Native `.hwp` / `.hwpx` Save As target.
+    #[cfg(not(target_arch = "wasm32"))]
+    HwpSaveAs { document: u64 },
+    /// Native `.hwp` / `.hwpx` Export PDF target.
+    #[cfg(not(target_arch = "wasm32"))]
+    HwpExportPdf { document: u64 },
 }
 
 /// What to do once Save As has written the document.
@@ -401,6 +430,10 @@ impl WordApp {
                     AfterSave::Closing => self.continue_after_save(result, saved),
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            AfterPick::HwpSaveAs { document } => self.finish_hwp_save_as(document, picked),
+            #[cfg(not(target_arch = "wasm32"))]
+            AfterPick::HwpExportPdf { document } => self.finish_hwp_export_pdf(document, picked),
         }
     }
 

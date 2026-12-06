@@ -236,6 +236,8 @@ impl WordApp {
             equation_symbol_set,
             md_source_visit,
             more_colors,
+            #[cfg(not(target_arch = "wasm32"))]
+                hwp_sessions: _,
         } = self;
         let Prefs {
             // App-wide: preferences, recent lists, and the settings the session owns while

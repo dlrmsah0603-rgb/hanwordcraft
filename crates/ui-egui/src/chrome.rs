@@ -138,6 +138,8 @@ pub(crate) fn qat_enabled(ctx: &egui::Context, app: &WordApp, id: &str) -> bool 
         "edit.undo" | "edit.redo" if app.session.md_source.is_some() => {
             craft::ui::runtime::commands::resolve(ctx, craft::keymap::CommandRef::new(id)).enabled
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        "edit.undo" | "edit.redo" if app.is_hwp_mode() => app.hwp_command_gate(id).is_some_and(|(e, _)| e),
         "edit.undo" => app.session.can_undo(),
         "edit.redo" => app.session.can_redo(),
         "file.save" => app.has_document(),
@@ -305,6 +307,10 @@ impl WordApp {
     /// Version stamp for `AppShell`'s `title_bar` slot (`None` while popups/keytips are active so they run live).
     pub(crate) fn title_bar_slot_version(&self) -> Option<u64> {
         use std::hash::{Hash as _, Hasher as _};
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.is_hwp_mode() {
+            return None;
+        }
         if self.chrome.undo || self.chrome.undo_closing.is_some() || self.chrome.search || self.keytips_active {
             return None;
         }
@@ -353,6 +359,10 @@ impl WordApp {
     /// Version stamp for `AppShell`'s `ribbon` / `ribbonDrop` slots (`None` when dropped down, Backstage, or Keytips are active).
     pub(crate) fn ribbon_slot_version(&self) -> Option<u64> {
         use std::hash::{Hash as _, Hasher as _};
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.is_hwp_mode() {
+            return None;
+        }
         if self.ribbon_dropped || self.ui.backstage || self.keytips_active || !self.dialog_host.is_empty() {
             return None;
         }
@@ -541,6 +551,10 @@ impl WordApp {
     /// Version stamp for `AppShell`'s `status` slot (`None` while a transient status message is shown).
     pub(crate) fn status_bar_slot_version(&self) -> Option<u64> {
         use std::hash::{Hash as _, Hasher as _};
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.is_hwp_mode() {
+            return None;
+        }
         if self.status_message().is_some() || self.keytips_active {
             return None;
         }

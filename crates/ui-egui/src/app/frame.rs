@@ -66,7 +66,11 @@ impl WordApp {
     /// Tell the host whether the document has unsaved changes ([`Services::on_dirty`]).
     pub(super) fn report_dirty(&self) {
         if let Some(f) = &self.services.on_dirty {
-            f(self.session.dirty || panes::has_comment_drafts(self));
+            #[cfg(not(target_arch = "wasm32"))]
+            let hwp_dirty = self.is_hwp_dirty();
+            #[cfg(target_arch = "wasm32")]
+            let hwp_dirty = false;
+            f(self.session.dirty || panes::has_comment_drafts(self) || hwp_dirty);
         }
     }
 
@@ -88,7 +92,17 @@ impl WordApp {
             self.chrome.focus_tick = self.chrome.focus_tick.wrapping_add(1);
         }
         // The status bar replays on this count; the layout is cached, and the bar reads it anyway.
-        self.chrome.page_total = if self.has_document() { self.session.layout().pages.len() } else { 0 };
+        #[cfg(not(target_arch = "wasm32"))]
+        let hwp_pages = self.hwp_page_total();
+        #[cfg(target_arch = "wasm32")]
+        let hwp_pages: Option<usize> = None;
+        self.chrome.page_total = if let Some(total) = hwp_pages {
+            total
+        } else if self.has_document() {
+            self.session.layout().pages.len()
+        } else {
+            0
+        };
         let window = self.windows.shown();
         let stale = |app: &WordApp| app.windows.shown() != window;
         let mode = self.screen_mode();
@@ -108,11 +122,23 @@ impl WordApp {
             // tabs and collapsed every one of them.
             .top(Slot::new("ribbonDrop").drops().size(SlotSize::Content), WordApp::ribbon_slot_version, |ui, _cx, app: &mut WordApp| {
                 if !stale(app) {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if app.is_hwp_mode() {
+                        crate::hwp_editor::show_toolbar(app, ui);
+                        *ribbon_out.borrow_mut() = Some(ribbon::no_ribbon());
+                        return;
+                    }
                     *ribbon_out.borrow_mut() = Some(ribbon::show(app, ui));
                 }
             })
             .top(Slot::new("ribbon").size(SlotSize::Content), WordApp::ribbon_slot_version, |ui, _cx, app: &mut WordApp| {
                 if !stale(app) {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if app.is_hwp_mode() {
+                        crate::hwp_editor::show_toolbar(app, ui);
+                        *ribbon_out.borrow_mut() = Some(ribbon::no_ribbon());
+                        return;
+                    }
                     *ribbon_out.borrow_mut() = Some(ribbon::show(app, ui));
                 }
             })
@@ -129,6 +155,11 @@ impl WordApp {
                     // is not a dead end (#3126). The page itself stays empty until one is made or
                     // opened, as #1129 has it.
                     crate::canvas::empty_state(app, ui);
+                    return;
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if app.is_hwp_mode() {
+                    crate::hwp_editor::show_canvas(app, ui);
                     return;
                 }
                 panes::show(app, ui, |ui, _cx, app| {

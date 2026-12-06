@@ -423,7 +423,8 @@ pub(crate) fn export_file_ext(format: &str) -> &str {
 /// and `.htm`)? Such an extension on a typed name gives way to the chosen type's; any other
 /// (`notes.v2`) is part of the name.
 pub(crate) fn is_document_ext(ext: &str) -> bool {
-    ["doc", "htm"].iter().any(|e| e.eq_ignore_ascii_case(ext)) || EXPORT_FORMATS.iter().any(|&(_, f)| export_file_ext(f).eq_ignore_ascii_case(ext))
+    ["doc", "hwp", "hwpx", "htm"].iter().any(|e| e.eq_ignore_ascii_case(ext))
+        || EXPORT_FORMATS.iter().any(|&(_, f)| export_file_ext(f).eq_ignore_ascii_case(ext))
 }
 
 /// The name an export to `format` is saved under: the chosen type's extension replaces a known

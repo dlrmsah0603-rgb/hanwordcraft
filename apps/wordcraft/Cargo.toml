@@ -4,8 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-default-run = "wordcraft"
+default-run = "hanwordcraft"
 description = "WordCraft desktop app"
+
+[[bin]]
+name = "hanwordcraft"
+path = "src/main.rs"
 
 [lints]
 workspace = true

@@ -126,6 +126,8 @@ impl WordApp {
         self.canvas.comment_draft_id = back.comment_draft_id;
         let session = &self.session;
         self.parked.retain(|d, _| session.is_open(*d));
+        #[cfg(not(target_arch = "wasm32"))]
+        self.hwp_sessions.retain(|d, _| session.is_open(*d));
         seen
     }
 
@@ -180,7 +182,11 @@ impl WordApp {
     pub(crate) fn document_unsaved_by_id(&self, id: u64) -> bool {
         let dirty = self.session.document_dirty(id);
         let unconfirmed = self.saves_in_flight.iter().any(|s| s.marked_saved && s.document == id);
-        dirty || unconfirmed
+        #[cfg(not(target_arch = "wasm32"))]
+        let hwp_dirty = self.hwp_sessions.get(&id).is_some_and(crate::hwp_editor::HwpEditorState::is_dirty);
+        #[cfg(target_arch = "wasm32")]
+        let hwp_dirty = false;
+        dirty || unconfirmed || hwp_dirty
     }
 
     /// Whether the open document `id` has comment or reply text typed but not yet written to

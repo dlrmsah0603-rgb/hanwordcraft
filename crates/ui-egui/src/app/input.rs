@@ -11,6 +11,10 @@ impl WordApp {
     /// except those on a shell slot drawn over it (the ribbon dropped down in Focus): `regions`
     /// are this pass's slot rects.
     pub(super) fn refocus_after_chrome_click(&mut self, ctx: &egui::Context, regions: &ShellRegions) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.is_hwp_mode() {
+            return;
+        }
         if self.ui.backstage || !self.dialog_host.is_empty() {
             return;
         }

@@ -138,6 +138,10 @@ fn gate_registered(app: &WordApp, id: &str) -> (bool, Option<&'static str>) {
     if !app.has_document() && !super::commands::works_without_document(id) {
         return (false, None);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(res) = app.hwp_command_gate(id) {
+        return res;
+    }
     let reason = app.session.why_disabled(id);
     (reason.is_none(), reason)
 }

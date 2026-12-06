@@ -188,6 +188,8 @@ impl WordApp {
             equation_symbol_set,
             md_source_visit,
             more_colors,
+            #[cfg(not(target_arch = "wasm32"))]
+            hwp_sessions: std::collections::HashMap::new(),
         }
     }
 

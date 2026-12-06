@@ -13,6 +13,10 @@ pub const OPEN_EXTS: &[&str] = &[
     "dotm",
     "doc",
     "dot",
+    #[cfg(not(target_arch = "wasm32"))]
+    "hwp",
+    #[cfg(not(target_arch = "wasm32"))]
+    "hwpx",
     "txt",
     "md",
     "markdown",
@@ -187,6 +191,17 @@ fn open_binary_doc(bytes: &[u8], password: Option<&str>) -> Result<(Document, bo
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn open_hwp(bytes: &[u8], password: Option<&str>) -> Result<(Document, bool), String> {
+    use hanwordcraft_hwp::HwpImportError;
+    match hanwordcraft_hwp::read_with_password_info(bytes, password) {
+        Ok(res) => Ok(res),
+        Err(HwpImportError::PasswordRequired) => Err(wordcraft_docx::PASSWORD_REQUIRED.to_string()),
+        Err(HwpImportError::WrongPassword) => Err(wordcraft_docx::WRONG_PASSWORD.to_string()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// [`open_bytes`] for a file that may be password-protected: a Word document encrypted with a
 /// password ([MS-OFFCRYPTO] agile or Standard encryption, under any Word extension, or the
 /// Word 97-2003 schemes) is decrypted with
@@ -244,6 +259,12 @@ fn read_bytes(name: &str, bytes: &[u8], password: Option<&str>, page: &wordcraft
     let mut doc = match ext.as_str() {
         "doc" | "dot" => {
             let (mut doc, encrypted) = open_binary_doc(bytes, password)?;
+            opened(&mut doc);
+            return Ok((doc, encrypted));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        "hwp" | "hwpx" => {
+            let (mut doc, encrypted) = open_hwp(bytes, password)?;
             opened(&mut doc);
             return Ok((doc, encrypted));
         }
