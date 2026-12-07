@@ -2309,6 +2309,80 @@ fn paste_merge_formatting_keeps_a_character_styles_emphasis_not_a_paragraph_styl
     }
 }
 #[test]
+fn paste_merge_keeps_emphasis_only_in_scripts_the_source_shows() {
+    use wordcraft_doc::styles::{Style, StyleKind};
+    use wordcraft_doc::{CharProps, Document, Path};
+
+    let latin = CharProps { bold: Some(true), italic: Some(true), ..Default::default() };
+    let split = CharProps { bold_cs: Some(false), italic_cs: Some(false), ..latin.clone() };
+    let complex = CharProps { bold: Some(false), italic: Some(false), bold_cs: Some(true), italic_cs: Some(true), ..Default::default() };
+    let inherited = CharProps { bold_cs: Some(true), italic_cs: Some(true), ..latin.clone() };
+    for (label, source_style, direct, expected) in [
+        ("marked complex", CharProps { cs: Some(true), ..Default::default() }, latin.clone(), (false, false)),
+        ("marked rtl", CharProps { rtl: Some(true), ..Default::default() }, split.clone(), (false, false)),
+        ("\u{e44}\u{e17}\u{e22} ", CharProps::default(), split.clone(), (false, false)),
+        ("\u{e44}\u{e17}\u{e22} Latin", CharProps::default(), split, (true, true)),
+        ("latin only", CharProps::default(), complex.clone(), (false, false)),
+        ("\u{e2a}\u{e2d}\u{e07}", CharProps::default(), complex, (true, true)),
+        ("explicit script off", CharProps { cs: Some(true), ..Default::default() }, CharProps { cs: Some(false), ..latin.clone() }, (true, true)),
+        ("paragraph only", inherited.clone(), CharProps::default(), (false, false)),
+        ("\u{e2a}\u{e32}\u{e21}", inherited.clone(), latin, (false, false)),
+        ("off", inherited, CharProps { bold: Some(false), italic: Some(false), ..Default::default() }, (false, false)),
+    ] {
+        let mut doc = Document::from_text(&format!("{label}\nTarget "));
+        Arc::make_mut(&mut doc.styles).upsert(Style { id: "Source".into(), kind: StyleKind::Paragraph, chr: source_style, ..Default::default() });
+        Arc::make_mut(&mut doc.styles).upsert(Style { id: "Target".into(), kind: StyleKind::Paragraph, ..Default::default() });
+        let source = doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+        source.props.style = Some("Source".into());
+        source.runs[0].props = direct;
+        doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().props.style = Some("Target".into());
+        let before = doc.body.clone();
+
+        let mut s = Session::new(doc);
+        run(&mut s, "select.range", json!({"anchor": Pos::body(0, 0), "focus": Pos::body(0, label.len())}));
+        run(&mut s, "edit.copy", json!({}));
+        run(&mut s, "caret.docEnd", json!({}));
+        let depth = s.undo_depth();
+        run(&mut s, "edit.pasteMerge", json!({}));
+        let p = s.doc.para(StoryRef::Body, &Path::top(1)).unwrap();
+        assert_eq!(p.text, format!("Target {label}"));
+        assert_eq!(p.props.style.as_deref(), Some("Target"));
+        let pasted = p.props_of_char("Target ".len());
+        assert_eq!((pasted.bold == Some(true), pasted.italic == Some(true)), expected, "{label}");
+        assert_eq!((pasted.bold_cs == Some(true), pasted.italic_cs == Some(true)), expected, "{label}");
+        assert_eq!(s.undo_depth(), depth + 1);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.body, before);
+    }
+}
+
+#[test]
+fn paste_merge_uses_the_copied_documents_paragraph_style() {
+    use wordcraft_doc::styles::{Style, StyleKind};
+    use wordcraft_doc::{CharProps, Document, Path};
+
+    let mut source = Document::from_text("Copied");
+    let mut target = Document::from_text("Target ");
+    let style =
+        Style { id: "SameName".into(), kind: StyleKind::Paragraph, chr: CharProps { cs: Some(true), ..Default::default() }, ..Default::default() };
+    Arc::make_mut(&mut source.styles).upsert(style.clone());
+    Arc::make_mut(&mut target.styles).upsert(Style { chr: CharProps::default(), ..style });
+    let p = source.para_mut(StoryRef::Body, &Path::top(0)).unwrap();
+    p.props.style = Some("SameName".into());
+    p.runs[0].props.bold = Some(true);
+    let mut s = Session::new(source);
+    run(&mut s, "select.all", json!({}));
+    run(&mut s, "edit.copy", json!({}));
+    s.add_document(target);
+    run(&mut s, "caret.docEnd", json!({}));
+    run(&mut s, "edit.pasteMerge", json!({}));
+    let pasted = s.doc.para(StoryRef::Body, &Path::top(0)).unwrap();
+    assert_eq!(pasted.text, "Target Copied");
+    assert_ne!(pasted.props_of_char("Target ".len()).bold, Some(true));
+    assert_ne!(pasted.props_of_char("Target ".len()).bold_cs, Some(true));
+}
+
+#[test]
 fn pasted_rtf_sections_link_their_headers_to_the_previous() {
     // #1378: the RTF's own header part ids mean nothing in this document; a pasted section
     // break keeps its page but links its headers and footers to the previous section.
@@ -10075,6 +10149,77 @@ fn password_protected_documents_round_trip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pdf_save_with_metric_notices_respects_password_policy() {
+    let dir = scratch_dir("pdf-notices-password");
+    let source = dir.join("source.docx");
+    let pdf = dir.join(".PDF");
+    let path = pdf.to_string_lossy();
+    let mut a = s();
+    run(&mut a, "document.setText", json!({"text": "Protected source"}));
+    let saved = run(&mut a, "file.save", json!({"path": source.to_string_lossy(), "password": "fixture-original"}));
+    assert_eq!(saved["encrypted"], true);
+    run(&mut a, "text.insert", json!({"text": "Unsaved text"}));
+    assert!(a.dirty);
+    let stamp = a.disk_stamp;
+    std::fs::write(&pdf, b"existing destination").unwrap();
+
+    let result = a.run("file.save", &json!({"path": path, "password": "fixture-rejected", "metricFontNotices": true}));
+    assert!(matches!(result, Err(crate::CmdError::Params(message)) if message.contains("can be saved with a password")));
+    assert_eq!(std::fs::read(&pdf).unwrap(), b"existing destination");
+    assert_eq!(a.password.as_ref().map(crate::io::Password::as_str), Some("fixture-original"));
+    assert_eq!(a.path.as_deref(), Some(source.as_path()));
+    assert_eq!(a.disk_stamp, stamp);
+    assert!(a.dirty);
+
+    let exported = run(&mut a, "file.save", json!({"path": path, "copy": true, "metricFontNotices": true}));
+    assert_eq!(exported["saved"], true);
+    assert_eq!(exported["copy"], true);
+    assert_eq!(exported["encrypted"], false);
+    assert!(exported["metricFontNotices"].is_array());
+    let bytes = std::fs::read(&pdf).unwrap();
+    assert!(bytes.starts_with(b"%PDF-"));
+    assert!(!bytes.windows(b"/Encrypt".len()).any(|part| part == b"/Encrypt"));
+    assert_eq!(a.password.as_ref().map(crate::io::Password::as_str), Some("fixture-original"));
+    assert_eq!(a.path.as_deref(), Some(source.as_path()));
+    assert_eq!(a.disk_stamp, stamp);
+    assert!(a.dirty);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_conditional_pdf_save_with_metric_notices_updates_the_written_stamp() {
+    let dir = scratch_dir("pdf-notices-unchanged");
+    let path = dir.join("document.pdf");
+    std::fs::write(&path, b"existing destination").unwrap();
+    let initial_stamp = crate::io::file_stamp(&path);
+    assert!(initial_stamp.is_some());
+    let mut a = s();
+    run(&mut a, "document.setText", json!({"text": "New PDF contents"}));
+    a.path = Some(path.clone());
+    a.disk_stamp = initial_stamp;
+    let params = json!({"ifUnchanged": true, "metricFontNotices": true});
+    let saved = a.run("file.save", &params).unwrap();
+    assert_eq!(saved["saved"], true);
+    assert!(saved["metricFontNotices"].is_array());
+    assert!(std::fs::read(&path).unwrap().starts_with(b"%PDF-"));
+    let saved_stamp = crate::io::file_stamp(&path);
+    assert_ne!(saved_stamp, initial_stamp);
+    assert_eq!(a.disk_stamp, saved_stamp);
+    assert!(!a.dirty);
+
+    std::fs::write(&path, b"another program's contents").unwrap();
+    run(&mut a, "text.insert", json!({"text": "Another edit"}));
+    let error = a.run("file.save", &params).unwrap_err().to_string();
+    assert!(error.contains("another program"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"another program's contents");
+    assert_eq!(a.disk_stamp, saved_stamp);
+    assert!(a.dirty);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn changing_a_shape_drops_the_geometry_kept_from_a_file() {
     // An ODT custom shape keeps its geometry as read, to save back; made another shape, it isn't
@@ -16891,6 +17036,47 @@ fn an_if_unchanged_save_leaves_a_file_another_program_changed() {
     r.run("text.insert", &json!({"text": "edit "})).unwrap();
     assert!(r.run("file.save", &json!({"ifUnchanged": true})).is_err());
     assert_eq!(std::fs::read(dir.join("renamed.docx")).unwrap(), theirs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #9865: a template saved over the document's own file is the file now, so AutoSave goes on
+/// from it instead of taking WordCraft's own write for another program's.
+#[test]
+fn a_template_saved_over_the_own_file_keeps_autosave_going() {
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(format!("wordcraft-9865-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("own.dotx").to_string_lossy().to_string();
+    let mut s = crate::Session::new(wordcraft_doc::Document::from_text("Mine"));
+    s.run("file.save", &json!({"path": p})).unwrap();
+    s.run("text.insert", &json!({"text": "more "})).unwrap();
+    s.run("file.saveTemplate", &json!({"path": p})).unwrap();
+    s.run("text.insert", &json!({"text": "again "})).unwrap();
+    s.run("file.save", &json!({"ifUnchanged": true})).expect("the template is the file now");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #9905: saving a template to a different path leaves `disk_stamp` alone, so AutoSave still
+/// refuses when another program changes the document's own file.
+#[test]
+fn a_template_saved_to_another_path_leaves_the_autosave_stamp_alone() {
+    use serde_json::json;
+    let dir = std::env::temp_dir().join(format!("wordcraft-9905-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let own = dir.join("own.docx");
+    let other = dir.join("other.dotx");
+    let mut s = crate::Session::new(wordcraft_doc::Document::from_text("Mine"));
+    s.run("file.save", &json!({"path": own.to_string_lossy()})).unwrap();
+    let stamp_before = s.disk_stamp;
+    s.run("text.insert", &json!({"text": "more "})).unwrap();
+    s.run("file.saveTemplate", &json!({"path": other.to_string_lossy()})).unwrap();
+    assert_eq!(s.disk_stamp, stamp_before, "saving a template elsewhere leaves the AutoSave stamp alone");
+
+    std::fs::write(&own, b"external").unwrap();
+    s.run("text.insert", &json!({"text": "again "})).unwrap();
+    let err = s.run("file.save", &json!({"ifUnchanged": true})).unwrap_err().to_string();
+    assert!(err.contains("changed or removed by another program"), "{err}");
+    assert_eq!(std::fs::read(&own).unwrap(), b"external");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
