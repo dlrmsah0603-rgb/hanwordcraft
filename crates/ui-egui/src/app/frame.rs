@@ -128,7 +128,11 @@ impl WordApp {
                         *ribbon_out.borrow_mut() = Some(ribbon::no_ribbon());
                         return;
                     }
-                    *ribbon_out.borrow_mut() = Some(ribbon::show(app, ui));
+                    let shown = ribbon::show(app, ui);
+                    // A measuring run lays out no tabs; when the real run then replays, keep the last real output.
+                    if !ui.is_sizing_pass() {
+                        *ribbon_out.borrow_mut() = Some(shown);
+                    }
                 }
             })
             .top(Slot::new("ribbon").size(SlotSize::Content), WordApp::ribbon_slot_version, |ui, _cx, app: &mut WordApp| {
@@ -139,7 +143,11 @@ impl WordApp {
                         *ribbon_out.borrow_mut() = Some(ribbon::no_ribbon());
                         return;
                     }
-                    *ribbon_out.borrow_mut() = Some(ribbon::show(app, ui));
+                    let shown = ribbon::show(app, ui);
+                    // A measuring run lays out no tabs; when the real run then replays, keep the last real output.
+                    if !ui.is_sizing_pass() {
+                        *ribbon_out.borrow_mut() = Some(shown);
+                    }
                 }
             })
             // As tall as the bar: a failure's line under the message puts Install below the first line, and a slot of
