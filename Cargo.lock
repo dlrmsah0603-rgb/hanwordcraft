@@ -1717,7 +1717,7 @@ name = "craft-geom"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=476e89cae7da3095924a405860d376087ea8b6b2#476e89cae7da3095924a405860d376087ea8b6b2"
 dependencies = [
- "kurbo",
+ "kurbo 0.13.1",
  "serde",
 ]
 
@@ -2044,7 +2044,7 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=476e89cae7da3095924a405860d376087ea8b6b2#476e89cae7da3095924a405860d376087ea8b6b2"
 dependencies = [
  "craft-geom",
- "kurbo",
+ "kurbo 0.13.1",
  "linesweeper",
  "thiserror 2.0.21",
 ]
@@ -4072,7 +4072,7 @@ dependencies = [
 
 [[package]]
 name = "hanwordcraft-hwp"
-version = "0.20.1"
+version = "0.20.2"
 dependencies = [
  "log",
  "resvg 0.47.0",

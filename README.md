@@ -56,7 +56,31 @@ hanwordcraft/
 
 - **Rust**: `1.95` 이상 (Edition 2024)
 - **Windows**: Visual Studio Build Tools (MSVC `link.exe`)
-- **`rhwp_original/`**: 프로젝트 루트에 원본 `rhwp` 저장소가 위치해 있어야 합니다.
+- **`rhwp_original/`**: `hanwordcraft` 저장소에는 `rhwp_original`의 소스 파일이 포함되어 있지 않으므로(클론 시 빈 폴더), 빌드 전에 아래 방법으로 **직접 클론**해야 합니다.
+
+### `rhwp_original` 수동 클론 (Sparse Checkout 권장)
+
+- **현재 기준 `rhwp` 저장소**: [`dlrmsah0603-rgb/rhwp-for-hanwordcraft`](https://github.com/dlrmsah0603-rgb/rhwp-for-hanwordcraft) (업스트림 `edwardkim/rhwp`)
+- **현재 사용 중인 버전 / 커밋**: `v0.9.2` (`c5208776a4d6c53eb228ad240a5253f79934eb19`)
+
+`hanwordcraft` 루트 폴더에서 아래 명령어로 `rhwp_original`을 클론하세요:
+
+```powershell
+# 1) 빈 rhwp_original 폴더가 이미 있다면 제거
+Remove-Item -Recurse -Force rhwp_original -ErrorAction SilentlyContinue
+
+# 2) Sparse + Shallow + Blobless 클론 (약 200 MB)
+git clone --filter=blob:none --depth=1 --sparse https://github.com/dlrmsah0603-rgb/rhwp-for-hanwordcraft rhwp_original
+
+# 3) hanwordcraft 빌드·테스트에 필요한 폴더만 체크아웃
+git -C rhwp_original sparse-checkout set --cone src crates vendor assets ttfs saved
+```
+
+*(특정 커밋으로 정확히 고정해야 할 경우: `git -C rhwp_original fetch --depth=1 origin c5208776a4d6c53eb228ad240a5253f79934eb19` 후 `git -C rhwp_original checkout c5208776a4d6c53eb228ad240a5253f79934eb19`)*
+
+#### 왜 Sparse Checkout을 사용해야 하나요?
+- **용량 절감 (약 25 GB → 약 200 MB)**: `rhwp` 저장소에는 `hanwordcraft` 빌드에 필요 없는 대용량 샘플·테스트·바인딩 폴더(`mydocs`, `pdf`, `samples`, `tools`, `tests`, `bindings/Flutter` 등)와 방대한 커밋 히스토리가 포함되어 있어 일반 `git clone`(또는 Sourcetree 기본 클론)으로 받으면 약 25 GB를 차지합니다.
+- **업데이트 시에도 유지**: `--sparse` 설정은 `rhwp_original/.git`에 저장되므로, 이후 `git pull`(Sourcetree Pull 포함)로 최신 `rhwp` 변경 사항을 받아도 불필요한 폴더가 다시 복원되지 않고 필요한 6개 폴더(`src`, `crates`, `vendor`, `assets`, `ttfs`, `saved`)만 유지됩니다.
 
 ---
 
