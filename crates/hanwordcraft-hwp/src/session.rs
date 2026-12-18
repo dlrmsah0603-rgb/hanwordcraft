@@ -233,6 +233,46 @@ pub struct HwpSession {
     revision: u64,
 }
 
+/// Rasterize an SVG page (produced by [`HwpSession::render_page_svg`]) into a premultiplied RGBA8 bitmap.
+pub fn rasterize_page_svg(page_index: u32, svg: &str, scale: f32) -> Result<RenderedHwpPage, HwpImportError> {
+    let options = usvg::Options { fontdb: shared_fontdb(), ..Default::default() };
+    let tree = usvg::Tree::from_str(svg, &options).map_err(|e| HwpImportError::Parse(format!("SVG parse error: {e}")))?;
+    let logical_width = tree.size().width().max(1.0);
+    let logical_height = tree.size().height().max(1.0);
+    let clamped_scale = scale.clamp(0.25, 4.0);
+    let width_px = (logical_width * clamped_scale).round().clamp(1.0, 4096.0) as u32;
+    let height_px = (logical_height * clamped_scale).round().clamp(1.0, 4096.0) as u32;
+
+    let mut pixmap = tiny_skia::Pixmap::new(width_px, height_px).ok_or_else(|| HwpImportError::Parse("failed to allocate page pixmap".into()))?;
+    pixmap.fill(tiny_skia::Color::WHITE);
+    let transform = tiny_skia::Transform::from_scale(width_px as f32 / logical_width, height_px as f32 / logical_height);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    Ok(RenderedHwpPage { page_index, width_px, height_px, logical_width, logical_height, rgba_premul: pixmap.take() })
+}
+
+fn delete_count_in_core(core: &mut rhwp::DocumentCore, cursor: &HwpCursor, offset: usize, count: usize) -> Result<(), HwpImportError> {
+    let res = if let Some(cell) = &cursor.cell {
+        if cell.cell_path.len() > 1 {
+            let path = cell.as_tuples();
+            core.delete_text_in_cell_by_path(cursor.section_idx, cell.parent_para_idx, &path, offset, count)
+        } else {
+            core.delete_text_in_cell_native(
+                cursor.section_idx,
+                cell.parent_para_idx,
+                cell.control_idx,
+                cell.cell_idx,
+                cell.cell_para_idx,
+                offset,
+                count,
+            )
+        }
+    } else {
+        core.delete_text_native(cursor.section_idx, cursor.para_idx, offset, count)
+    };
+    res.map(|_| ()).map_err(map_core_error)
+}
+
 impl HwpSession {
     /// Parse an `.hwp` or `.hwpx` document into an interactive `HwpSession`.
     pub fn open(bytes: &[u8], password: Option<&str>, format_hint: Option<HwpFormat>) -> Result<Self, HwpImportError> {
@@ -291,23 +331,15 @@ impl HwpSession {
         !self.redo_stack.is_empty()
     }
 
+    /// Render a 0-based page to SVG (via `rhwp`).
+    pub fn render_page_svg(&self, page_index: u32) -> Result<String, HwpImportError> {
+        self.core.render_page_svg_native(page_index).map_err(map_core_error)
+    }
+
     /// Render a 0-based page to SVG (via `rhwp`) and rasterize it in pure Rust (via `resvg`).
     pub fn render_page_rgba(&self, page_index: u32, scale: f32) -> Result<RenderedHwpPage, HwpImportError> {
-        let svg = self.core.render_page_svg_native(page_index).map_err(map_core_error)?;
-        let options = usvg::Options { fontdb: shared_fontdb(), ..Default::default() };
-        let tree = usvg::Tree::from_str(&svg, &options).map_err(|e| HwpImportError::Parse(format!("SVG parse error: {e}")))?;
-        let logical_width = tree.size().width().max(1.0);
-        let logical_height = tree.size().height().max(1.0);
-        let clamped_scale = scale.clamp(0.25, 4.0);
-        let width_px = (logical_width * clamped_scale).round().clamp(1.0, 4096.0) as u32;
-        let height_px = (logical_height * clamped_scale).round().clamp(1.0, 4096.0) as u32;
-
-        let mut pixmap = tiny_skia::Pixmap::new(width_px, height_px).ok_or_else(|| HwpImportError::Parse("failed to allocate page pixmap".into()))?;
-        pixmap.fill(tiny_skia::Color::WHITE);
-        let transform = tiny_skia::Transform::from_scale(width_px as f32 / logical_width, height_px as f32 / logical_height);
-        resvg::render(&tree, transform, &mut pixmap.as_mut());
-
-        Ok(RenderedHwpPage { page_index, width_px, height_px, logical_width, logical_height, rgba_premul: pixmap.take() })
+        let svg = self.render_page_svg(page_index)?;
+        rasterize_page_svg(page_index, &svg, scale)
     }
 
     /// Map page-local CSS pixel coordinates `(x, y)` on `page_index` to a logical caret.
@@ -483,15 +515,33 @@ impl HwpSession {
         }
     }
 
-    fn push_undo_snapshot(&mut self, cursor: &HwpCursor) {
+    fn record_undo_snapshot(&mut self, snap_id: u32, saved_cursor: HwpCursor) {
         for (redo_id, _) in self.redo_stack.drain(..) {
             self.core.discard_snapshot_native(redo_id);
         }
-        let id = self.core.save_snapshot_native();
-        self.undo_stack.push((id, cursor.clone()));
+        self.undo_stack.push((snap_id, saved_cursor));
         while self.undo_stack.len() > MAX_UNDO_SNAPSHOTS {
             let (old_id, _) = self.undo_stack.remove(0);
             self.core.discard_snapshot_native(old_id);
+        }
+        self.finish_mutation();
+    }
+
+    fn with_undo_snapshot<T>(
+        &mut self,
+        saved_cursor: HwpCursor,
+        f: impl FnOnce(&mut rhwp::DocumentCore) -> Result<T, HwpImportError>,
+    ) -> Result<T, HwpImportError> {
+        let snap_id = self.core.save_snapshot_native();
+        match f(&mut self.core) {
+            Ok(value) => {
+                self.record_undo_snapshot(snap_id, saved_cursor);
+                Ok(value)
+            }
+            Err(err) => {
+                self.core.discard_snapshot_native(snap_id);
+                Err(err)
+            }
         }
     }
 
@@ -541,29 +591,30 @@ impl HwpSession {
         if text.is_empty() {
             return Ok(());
         }
-        self.push_undo_snapshot(cursor);
-        let res = if let Some(cell) = &cursor.cell {
-            if cell.cell_path.len() > 1 {
-                let path = cell.as_tuples();
-                self.core.insert_text_in_cell_by_path(cursor.section_idx, cell.parent_para_idx, &path, cursor.char_offset, text)
+        let saved = cursor.clone();
+        let raw = self.with_undo_snapshot(saved.clone(), |core| {
+            let res = if let Some(cell) = &saved.cell {
+                if cell.cell_path.len() > 1 {
+                    let path = cell.as_tuples();
+                    core.insert_text_in_cell_by_path(saved.section_idx, cell.parent_para_idx, &path, saved.char_offset, text)
+                } else {
+                    core.insert_text_in_cell_native(
+                        saved.section_idx,
+                        cell.parent_para_idx,
+                        cell.control_idx,
+                        cell.cell_idx,
+                        cell.cell_para_idx,
+                        saved.char_offset,
+                        text,
+                    )
+                }
             } else {
-                self.core.insert_text_in_cell_native(
-                    cursor.section_idx,
-                    cell.parent_para_idx,
-                    cell.control_idx,
-                    cell.cell_idx,
-                    cell.cell_para_idx,
-                    cursor.char_offset,
-                    text,
-                )
-            }
-        } else {
-            self.core.insert_text_native(cursor.section_idx, cursor.para_idx, cursor.char_offset, text)
-        };
-        let raw = res.map_err(map_core_error)?;
+                core.insert_text_native(saved.section_idx, saved.para_idx, saved.char_offset, text)
+            };
+            res.map_err(map_core_error)
+        })?;
         let fallback_offset = cursor.char_offset.saturating_add(text.chars().count());
         cursor.char_offset = json_usize_field(&raw, "charOffset").unwrap_or(fallback_offset);
-        self.finish_mutation();
         Ok(())
     }
 
@@ -574,80 +625,51 @@ impl HwpSession {
         if count == 0 {
             return Ok(());
         }
-        self.push_undo_snapshot(cursor);
-        self.delete_count_raw(cursor, start, count)?;
+        let saved = cursor.clone();
+        self.with_undo_snapshot(saved.clone(), |core| delete_count_in_core(core, &saved, start, count))?;
         cursor.char_offset = start;
-        self.finish_mutation();
         Ok(())
-    }
-
-    fn delete_count_raw(&mut self, cursor: &HwpCursor, offset: usize, count: usize) -> Result<(), HwpImportError> {
-        let res = if let Some(cell) = &cursor.cell {
-            if cell.cell_path.len() > 1 {
-                let path = cell.as_tuples();
-                self.core.delete_text_in_cell_by_path(cursor.section_idx, cell.parent_para_idx, &path, offset, count)
-            } else {
-                self.core.delete_text_in_cell_native(
-                    cursor.section_idx,
-                    cell.parent_para_idx,
-                    cell.control_idx,
-                    cell.cell_idx,
-                    cell.cell_para_idx,
-                    offset,
-                    count,
-                )
-            }
-        } else {
-            self.core.delete_text_native(cursor.section_idx, cursor.para_idx, offset, count)
-        };
-        res.map(|_| ()).map_err(map_core_error)
     }
 
     /// Handle Backspace at `cursor`, merging with the previous paragraph at offset 0.
     pub fn delete_backward(&mut self, cursor: &mut HwpCursor) -> Result<(), HwpImportError> {
         if cursor.char_offset > 0 {
-            self.push_undo_snapshot(cursor);
+            let saved = cursor.clone();
             let target = cursor.char_offset - 1;
-            self.delete_count_raw(cursor, target, 1)?;
+            self.with_undo_snapshot(saved.clone(), |core| delete_count_in_core(core, &saved, target, 1))?;
             cursor.char_offset = target;
-            self.finish_mutation();
             return Ok(());
         }
         if let Some(cell) = cursor.cell.clone() {
             if cell.inner_para_idx() == 0 {
                 return Ok(());
             }
-            self.push_undo_snapshot(cursor);
-            let raw = if cell.cell_path.len() > 1 {
-                let path = cell.as_tuples();
-                self.core.merge_paragraph_in_cell_by_path(cursor.section_idx, cell.parent_para_idx, &path)
-            } else {
-                self.core.merge_paragraph_in_cell_native(
-                    cursor.section_idx,
-                    cell.parent_para_idx,
-                    cell.control_idx,
-                    cell.cell_idx,
-                    cell.cell_para_idx,
-                )
-            }
-            .map_err(map_core_error)?;
+            let saved = cursor.clone();
+            let raw = self.with_undo_snapshot(saved.clone(), |core| {
+                let res = if cell.cell_path.len() > 1 {
+                    let path = cell.as_tuples();
+                    core.merge_paragraph_in_cell_by_path(saved.section_idx, cell.parent_para_idx, &path)
+                } else {
+                    core.merge_paragraph_in_cell_native(saved.section_idx, cell.parent_para_idx, cell.control_idx, cell.cell_idx, cell.cell_para_idx)
+                };
+                res.map_err(map_core_error)
+            })?;
             let new_idx = json_usize_field(&raw, "cellParaIndex").unwrap_or_else(|| cell.inner_para_idx().saturating_sub(1));
             let new_off = json_usize_field(&raw, "charOffset").unwrap_or(0);
             if let Some(c) = &mut cursor.cell {
                 c.set_inner_para_idx(new_idx);
             }
             cursor.char_offset = new_off;
-            self.finish_mutation();
             return Ok(());
         }
         if cursor.para_idx == 0 {
             return Ok(());
         }
-        self.push_undo_snapshot(cursor);
-        let raw = self.core.merge_paragraph_native(cursor.section_idx, cursor.para_idx).map_err(map_core_error)?;
+        let saved = cursor.clone();
+        let raw =
+            self.with_undo_snapshot(saved.clone(), |core| core.merge_paragraph_native(saved.section_idx, saved.para_idx).map_err(map_core_error))?;
         cursor.para_idx = json_usize_field(&raw, "paraIdx").unwrap_or(cursor.para_idx - 1);
         cursor.char_offset = json_usize_field(&raw, "charOffset").unwrap_or(0);
-        self.finish_mutation();
         Ok(())
     }
 
@@ -655,9 +677,8 @@ impl HwpSession {
     pub fn delete_forward(&mut self, cursor: &mut HwpCursor) -> Result<(), HwpImportError> {
         let len = self.current_para_len(cursor);
         if cursor.char_offset < len {
-            self.push_undo_snapshot(cursor);
-            self.delete_count_raw(cursor, cursor.char_offset, 1)?;
-            self.finish_mutation();
+            let saved = cursor.clone();
+            self.with_undo_snapshot(saved.clone(), |core| delete_count_in_core(core, &saved, saved.char_offset, 1))?;
             return Ok(());
         }
         let cur_idx = self.current_para_in_group(cursor);
@@ -665,58 +686,66 @@ impl HwpSession {
         if cur_idx + 1 >= group_len {
             return Ok(());
         }
-        self.push_undo_snapshot(cursor);
-        if let Some(cell) = cursor.cell.clone() {
-            if cell.cell_path.len() > 1 {
-                let mut path = cell.as_tuples();
-                if let Some(last) = path.last_mut() {
-                    last.2 = cur_idx + 1;
+        let saved = cursor.clone();
+        self.with_undo_snapshot(saved.clone(), |core| {
+            if let Some(cell) = &saved.cell {
+                if cell.cell_path.len() > 1 {
+                    let mut path = cell.as_tuples();
+                    if let Some(last) = path.last_mut() {
+                        last.2 = cur_idx + 1;
+                    }
+                    let _ = core.merge_paragraph_in_cell_by_path(saved.section_idx, cell.parent_para_idx, &path).map_err(map_core_error)?;
+                } else {
+                    let _ = core
+                        .merge_paragraph_in_cell_native(
+                            saved.section_idx,
+                            cell.parent_para_idx,
+                            cell.control_idx,
+                            cell.cell_idx,
+                            cell.cell_para_idx + 1,
+                        )
+                        .map_err(map_core_error)?;
                 }
-                let _ = self.core.merge_paragraph_in_cell_by_path(cursor.section_idx, cell.parent_para_idx, &path).map_err(map_core_error)?;
             } else {
-                let _ = self
-                    .core
-                    .merge_paragraph_in_cell_native(cursor.section_idx, cell.parent_para_idx, cell.control_idx, cell.cell_idx, cell.cell_para_idx + 1)
-                    .map_err(map_core_error)?;
+                let _ = core.merge_paragraph_native(saved.section_idx, saved.para_idx + 1).map_err(map_core_error)?;
             }
-        } else {
-            let _ = self.core.merge_paragraph_native(cursor.section_idx, cursor.para_idx + 1).map_err(map_core_error)?;
-        }
-        self.finish_mutation();
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Split the paragraph at `cursor` (Enter key).
     pub fn split_paragraph(&mut self, cursor: &mut HwpCursor) -> Result<(), HwpImportError> {
-        self.push_undo_snapshot(cursor);
+        let saved = cursor.clone();
         if let Some(cell) = cursor.cell.clone() {
-            let raw = if cell.cell_path.len() > 1 {
-                let path = cell.as_tuples();
-                self.core.split_paragraph_in_cell_by_path(cursor.section_idx, cell.parent_para_idx, &path, cursor.char_offset, None)
-            } else {
-                self.core.split_paragraph_in_cell_native(
-                    cursor.section_idx,
-                    cell.parent_para_idx,
-                    cell.control_idx,
-                    cell.cell_idx,
-                    cell.cell_para_idx,
-                    cursor.char_offset,
-                    None,
-                )
-            }
-            .map_err(map_core_error)?;
+            let raw = self.with_undo_snapshot(saved.clone(), |core| {
+                let res = if cell.cell_path.len() > 1 {
+                    let path = cell.as_tuples();
+                    core.split_paragraph_in_cell_by_path(saved.section_idx, cell.parent_para_idx, &path, saved.char_offset, None)
+                } else {
+                    core.split_paragraph_in_cell_native(
+                        saved.section_idx,
+                        cell.parent_para_idx,
+                        cell.control_idx,
+                        cell.cell_idx,
+                        cell.cell_para_idx,
+                        saved.char_offset,
+                        None,
+                    )
+                };
+                res.map_err(map_core_error)
+            })?;
             let new_idx = json_usize_field(&raw, "cellParaIndex").unwrap_or_else(|| cell.inner_para_idx() + 1);
             if let Some(c) = &mut cursor.cell {
                 c.set_inner_para_idx(new_idx);
             }
             cursor.char_offset = 0;
-            self.finish_mutation();
             return Ok(());
         }
-        let raw = self.core.split_paragraph_native(cursor.section_idx, cursor.para_idx, cursor.char_offset, None).map_err(map_core_error)?;
+        let raw = self.with_undo_snapshot(saved.clone(), |core| {
+            core.split_paragraph_native(saved.section_idx, saved.para_idx, saved.char_offset, None).map_err(map_core_error)
+        })?;
         cursor.para_idx = json_usize_field(&raw, "paraIdx").unwrap_or(cursor.para_idx + 1);
         cursor.char_offset = json_usize_field(&raw, "charOffset").unwrap_or(0);
-        self.finish_mutation();
         Ok(())
     }
 
@@ -790,50 +819,50 @@ impl HwpSession {
             }
         };
         let props_json = props.to_string();
-        self.push_undo_snapshot(cursor);
-        let res = if let Some(cell) = &cursor.cell {
-            if cell.cell_path.len() > 1 {
-                let path = cell.as_tuples();
-                self.core.apply_char_format_in_cell_by_path(cursor.section_idx, cell.parent_para_idx, &path, start, end, &props_json)
+        let saved = cursor.clone();
+        self.with_undo_snapshot(saved.clone(), |core| {
+            let res = if let Some(cell) = &saved.cell {
+                if cell.cell_path.len() > 1 {
+                    let path = cell.as_tuples();
+                    core.apply_char_format_in_cell_by_path(saved.section_idx, cell.parent_para_idx, &path, start, end, &props_json)
+                } else {
+                    core.apply_char_format_in_cell_native(
+                        saved.section_idx,
+                        cell.parent_para_idx,
+                        cell.control_idx,
+                        cell.cell_idx,
+                        cell.cell_para_idx,
+                        start,
+                        end,
+                        &props_json,
+                    )
+                }
             } else {
-                self.core.apply_char_format_in_cell_native(
-                    cursor.section_idx,
-                    cell.parent_para_idx,
-                    cell.control_idx,
-                    cell.cell_idx,
-                    cell.cell_para_idx,
-                    start,
-                    end,
-                    &props_json,
-                )
-            }
-        } else {
-            self.core.apply_char_format_native(cursor.section_idx, cursor.para_idx, start, end, &props_json)
-        };
-        res.map_err(map_core_error)?;
-        self.finish_mutation();
-        Ok(())
+                core.apply_char_format_native(saved.section_idx, saved.para_idx, start, end, &props_json)
+            };
+            res.map(|_| ()).map_err(map_core_error)
+        })
     }
 
     /// Apply JSON paragraph format properties (e.g. `{"alignment":"center"}`) at `cursor`.
     pub fn apply_para_format(&mut self, cursor: &HwpCursor, props: &Value) -> Result<(), HwpImportError> {
         let props_json = props.to_string();
-        self.push_undo_snapshot(cursor);
-        let res = if let Some(cell) = &cursor.cell {
-            self.core.apply_para_format_in_cell_native(
-                cursor.section_idx,
-                cell.parent_para_idx,
-                cell.control_idx,
-                cell.cell_idx,
-                cell.inner_para_idx(),
-                &props_json,
-            )
-        } else {
-            self.core.apply_para_format_native(cursor.section_idx, cursor.para_idx, &props_json)
-        };
-        res.map_err(map_core_error)?;
-        self.finish_mutation();
-        Ok(())
+        let saved = cursor.clone();
+        self.with_undo_snapshot(saved.clone(), |core| {
+            let res = if let Some(cell) = &saved.cell {
+                core.apply_para_format_in_cell_native(
+                    saved.section_idx,
+                    cell.parent_para_idx,
+                    cell.control_idx,
+                    cell.cell_idx,
+                    cell.inner_para_idx(),
+                    &props_json,
+                )
+            } else {
+                core.apply_para_format_native(saved.section_idx, saved.para_idx, &props_json)
+            };
+            res.map(|_| ()).map_err(map_core_error)
+        })
     }
 
     pub fn toggle_bold(&mut self, cursor: &HwpCursor, range: Option<(usize, usize)>) -> Result<(), HwpImportError> {

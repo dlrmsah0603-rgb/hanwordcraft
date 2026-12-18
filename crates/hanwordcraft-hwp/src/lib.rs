@@ -11,7 +11,9 @@ mod style;
 mod units;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use session::{HwpCellPathStep, HwpCellTarget, HwpCharProps, HwpCursor, HwpCursorRect, HwpFormat, HwpParaProps, HwpSession, RenderedHwpPage};
+pub use session::{
+    HwpCellPathStep, HwpCellTarget, HwpCharProps, HwpCursor, HwpCursorRect, HwpFormat, HwpParaProps, HwpSession, RenderedHwpPage, rasterize_page_svg,
+};
 
 /// Whether `path` has an `.hwp` or `.hwpx` extension (case-insensitive).
 pub fn is_hwp_path(path: &std::path::Path) -> bool {

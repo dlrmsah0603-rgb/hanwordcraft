@@ -25,7 +25,11 @@
 - **릴리스 바이너리 이름**: Windows 릴리스 실행 파일명 `hanwordcraft.exe`
 
 ### TODO / 알려진 제한 사항
-- [ ] **타이핑·삭제 입력 지연 최적화**: 현재 글씨 입력/삭제마다 페이지 SVG 재생성 및 `resvg` 전체 래스터화가 동기 실행되어 입력 지연이 큼 (부분 영역/증분 렌더링 또는 비동기 디바운스 캐싱 필요)
+- [x] **HWP/HWPX·PDF 원자적 안전 저장**: `wordcraft_engine::io::write_file`(`safe_save`)을 통해 임시 파일 작성·동기화 후 원자적 교체
+- [x] **선택 영역 삭제 오류 전파 및 상태 보존**: 삭제 실패 시 오류를 반환하고 선택 영역/커서 및 `HwpSession` Undo/Redo·dirty·revision 상태를 보존
+- [x] **`rhwp_original` 커밋 고정 및 검증**: `rhwp-original.rev`, `scripts/setup-rhwp.ps1`/`sh`, `build.rs` 버전 검증(`HANWORDCRAFT_STRICT_RHWP_REV=1`로 엄격 차단 가능)
+- [x] **비동기 백그라운드 래스터화 및 SVG 해시 증분 캐시**: 문서 revision 변경 시 전체 캐시를 비우지 않고 변경된 페이지만 백그라운드 스레드에서 래스터화
+- [ ] **페이지 내부 부분 영역(dirty region) 증분 SVG 재렌더링**: 현재 변경된 페이지는 페이지 단위로 SVG 재생성 및 래스터화 수행
 - [ ] **HWP 캔버스 우클릭 컨텍스트 메뉴 구현**: 현재 HWP 네이티브 캔버스에서 우클릭 메뉴(복사·잘라내기·붙여넣기, 글자/문단 모양, 표 편집 등)가 동작하지 않음
 - [ ] **고급 편집 UI 확장**: HWP 네이티브 모드에서의 표 행/열 추가·삭제, 그림 삽입, 찾기/바꾸기, 다중 문단 드래그 선택
 - **WASM 미지원 범위**: WebAssembly(`wasm32`) 빌드에는 `rhwp`와 `resvg` 기반 HWP 네이티브 로더/에디터를 포함하지 않습니다 (`not(wasm32)` 조건부 컴파일 격리).
@@ -58,25 +62,48 @@ hanwordcraft/
 - **Windows**: Visual Studio Build Tools (MSVC `link.exe`)
 - **`rhwp_original/`**: `hanwordcraft` 저장소에는 `rhwp_original`의 소스 파일이 포함되어 있지 않으므로(클론 시 빈 폴더), 빌드 전에 아래 방법으로 **직접 클론**해야 합니다.
 
-### `rhwp_original` 수동 클론 (Sparse Checkout 권장)
+### `rhwp_original` 고정 커밋 설치 및 검증 (Sparse Checkout 권장)
 
 - **현재 기준 `rhwp` 저장소**: [`dlrmsah0603-rgb/rhwp-for-hanwordcraft`](https://github.com/dlrmsah0603-rgb/rhwp-for-hanwordcraft) (업스트림 `edwardkim/rhwp`)
-- **현재 사용 중인 버전 / 커밋**: `v0.9.2` (`c5208776a4d6c53eb228ad240a5253f79934eb19`)
+- **고정 커밋 기준 파일**: [`rhwp-original.rev`](rhwp-original.rev) (`v0.9.2`, `c5208776a4d6c53eb228ad240a5253f79934eb19`)
 
-`hanwordcraft` 루트 폴더에서 아래 명령어로 `rhwp_original`을 클론하세요:
+권장 방법은 저장소에 포함된 스크립트로 고정 커밋을 Sparse Checkout하고 검증하는 것입니다:
+
+```powershell
+# Windows (PowerShell): 고정 커밋 클론 또는 확인
+.\scripts\setup-rhwp.ps1
+.\scripts\setup-rhwp.ps1 -Check
+
+# 기존 체크아웃을 고정 커밋으로 전환 (작업 트리가 깨끗할 때만 허용)
+.\scripts\setup-rhwp.ps1 -Sync
+```
+
+```sh
+# macOS / Linux (POSIX sh)
+./scripts/setup-rhwp.sh
+./scripts/setup-rhwp.sh --check
+./scripts/setup-rhwp.sh --sync
+```
+
+빌드 시 `crates/hanwordcraft-hwp/build.rs`가 `rhwp_original`의 `HEAD`와 `rhwp-original.rev`의 일치 여부를 검사해 불일치 시 경고를 출력합니다. CI나 릴리스 빌드에서 불일치를 실패로 처리하려면 `HANWORDCRAFT_STRICT_RHWP_REV=1` 환경 변수를 설정하세요.
+
+수동으로 클론해야 할 경우(기본 브랜치 HEAD가 아닌 고정 SHA를 직접 체크아웃):
 
 ```powershell
 # 1) 빈 rhwp_original 폴더가 이미 있다면 제거
 Remove-Item -Recurse -Force rhwp_original -ErrorAction SilentlyContinue
 
-# 2) Sparse + Shallow + Blobless 클론 (약 200 MB)
-git clone --filter=blob:none --depth=1 --sparse https://github.com/dlrmsah0603-rgb/rhwp-for-hanwordcraft rhwp_original
+# 2) Sparse + Blobless 클론 (체크아웃 보류)
+git clone --filter=blob:none --no-checkout --sparse https://github.com/dlrmsah0603-rgb/rhwp-for-hanwordcraft rhwp_original
 
-# 3) hanwordcraft 빌드·테스트에 필요한 폴더만 체크아웃
+# 3) hanwordcraft 빌드·테스트에 필요한 폴더만 Sparse Checkout 설정
 git -C rhwp_original sparse-checkout set --cone src crates vendor assets ttfs saved
-```
 
-*(특정 커밋으로 정확히 고정해야 할 경우: `git -C rhwp_original fetch --depth=1 origin c5208776a4d6c53eb228ad240a5253f79934eb19` 후 `git -C rhwp_original checkout c5208776a4d6c53eb228ad240a5253f79934eb19`)*
+# 4) rhwp-original.rev에 고정된 정확한 커밋 fetch 및 detached checkout
+$rhwpRev = (Get-Content -Raw rhwp-original.rev).Trim()
+git -C rhwp_original fetch --depth=1 origin $rhwpRev
+git -C rhwp_original checkout --detach $rhwpRev
+```
 
 #### 왜 Sparse Checkout을 사용해야 하나요?
 - **용량 절감 (약 25 GB → 약 200 MB)**: `rhwp` 저장소에는 `hanwordcraft` 빌드에 필요 없는 대용량 샘플·테스트·바인딩 폴더(`mydocs`, `pdf`, `samples`, `tools`, `tests`, `bindings/Flutter` 등)와 방대한 커밋 히스토리가 포함되어 있어 일반 `git clone`(또는 Sourcetree 기본 클론)으로 받으면 약 25 GB를 차지합니다.

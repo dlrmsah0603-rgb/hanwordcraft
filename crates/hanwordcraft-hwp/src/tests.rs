@@ -153,3 +153,49 @@ fn hwp_session_export_pdf_produces_pdf_header() {
     let pdf = session.export_pdf().unwrap();
     assert!(pdf.starts_with(b"%PDF-"), "expected PDF header");
 }
+
+#[test]
+fn failed_mutation_preserves_undo_redo_dirty_and_revision() {
+    let bytes = fixture("blank2010.hwp");
+
+    // Clean session stays clean with unchanged revision and empty undo stack.
+    let mut clean = HwpSession::open(&bytes, None, Some(HwpFormat::Hwp)).unwrap();
+    let clean_rev = clean.revision();
+    let mut bad_cursor = HwpCursor { section_idx: 999, para_idx: 0, char_offset: 0, cell: None };
+    assert!(clean.delete_range_in_current_para(&mut bad_cursor, 0, 2).is_err());
+    assert!(!clean.is_dirty());
+    assert!(!clean.can_undo());
+    assert_eq!(clean.revision(), clean_rev);
+    assert_eq!(bad_cursor.char_offset, 0);
+
+    // Session with redo branch keeps redo/undo/revision intact when mutation fails.
+    let mut session = HwpSession::open(&bytes, None, Some(HwpFormat::Hwp)).unwrap();
+    let mut cursor = HwpCursor::default();
+    session.insert_text(&mut cursor, "hello").unwrap();
+    assert!(session.undo(&mut cursor));
+    assert!(session.can_redo());
+    let can_undo_before = session.can_undo();
+    let rev_before = session.revision();
+    let dirty_before = session.is_dirty();
+
+    let mut invalid = HwpCursor { section_idx: 999, para_idx: 0, char_offset: 3, cell: None };
+    assert!(session.delete_range_in_current_para(&mut invalid, 0, 2).is_err());
+    assert!(session.can_redo(), "failed mutation must not discard redo stack");
+    assert_eq!(session.can_undo(), can_undo_before);
+    assert_eq!(session.revision(), rev_before);
+    assert_eq!(session.is_dirty(), dirty_before);
+    assert_eq!(invalid.char_offset, 3);
+}
+
+#[test]
+fn render_page_svg_and_rasterize_page_svg_produce_valid_bitmap() {
+    let bytes = fixture("111exam_social.hwp");
+    let session = HwpSession::open(&bytes, None, None).unwrap();
+    let svg = session.render_page_svg(0).unwrap();
+    assert!(!svg.is_empty());
+    let page = rasterize_page_svg(0, &svg, 1.0).unwrap();
+    assert!(page.width_px > 0 && page.height_px > 0);
+    assert_eq!(page.rgba_premul.len(), (page.width_px * page.height_px * 4) as usize);
+    let has_non_white = page.rgba_premul.chunks_exact(4).any(|px| px[0] < 250 || px[1] < 250 || px[2] < 250);
+    assert!(has_non_white, "rasterized SVG page should contain visible ink");
+}
