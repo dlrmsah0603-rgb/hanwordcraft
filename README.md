@@ -65,7 +65,7 @@ hanwordcraft/
 ### `rhwp_original` 고정 커밋 설치 및 검증 (Sparse Checkout 권장)
 
 - **현재 기준 `rhwp` 저장소**: [`dlrmsah0603-rgb/rhwp-for-hanwordcraft`](https://github.com/dlrmsah0603-rgb/rhwp-for-hanwordcraft) (업스트림 `edwardkim/rhwp`)
-- **고정 커밋 기준 파일**: [`rhwp-original.rev`](rhwp-original.rev) (`v0.9.2`, `c5208776a4d6c53eb228ad240a5253f79934eb19`)
+- **고정 커밋 기준 파일**: [`rhwp-original.rev`](rhwp-original.rev) (`v0.9.3`, `d29161a12171a8dab4982089752b25414fd2bd4f`)
 
 권장 방법은 저장소에 포함된 스크립트로 고정 커밋을 Sparse Checkout하고 검증하는 것입니다:
 

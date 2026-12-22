@@ -65,6 +65,13 @@ struct RasterQueue {
     shutdown: bool,
 }
 
+impl RasterQueue {
+    fn enqueue(&mut self, job: RasterJob) {
+        self.pending.retain(|existing| existing.page_index != job.page_index);
+        self.pending.push(job);
+    }
+}
+
 struct PageRasterWorker {
     shared: Arc<(Mutex<RasterQueue>, Condvar)>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -118,8 +125,7 @@ impl PageRasterWorker {
     fn submit(&self, job: RasterJob) {
         let (lock, cvar) = &*self.shared;
         let mut queue = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        queue.pending.retain(|existing| existing.page_index != job.page_index);
-        queue.pending.push(job);
+        queue.enqueue(job);
         cvar.notify_one();
     }
 
@@ -139,7 +145,9 @@ impl Drop for PageRasterWorker {
             queue.pending.clear();
             cvar.notify_all();
         }
-        let _ = self.handle.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -1464,5 +1472,25 @@ mod tests {
         }
         assert_eq!(state.page_textures.get(&0).unwrap().revision, rev_edited);
         assert!(state.in_flight.is_empty());
+    }
+
+    #[test]
+    fn page_raster_worker_drop_cancels_pending_and_joins_thread() {
+        let mut q = RasterQueue::default();
+        let minimal_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"#;
+        q.enqueue(RasterJob { page_index: 0, scale: 1.0, scale_key: 100, revision: 1, svg_hash: 1, svg: minimal_svg.into() });
+        q.enqueue(RasterJob { page_index: 0, scale: 1.0, scale_key: 100, revision: 2, svg_hash: 2, svg: minimal_svg.into() });
+        assert_eq!(q.pending.len(), 1, "same-page jobs must coalesce to the latest revision");
+        assert_eq!(q.pending[0].revision, 2);
+
+        let worker = PageRasterWorker::spawn(egui::Context::default()).unwrap();
+        let shared = Arc::clone(&worker.shared);
+        worker.submit(RasterJob { page_index: 0, scale: 1.0, scale_key: 100, revision: 1, svg_hash: 1, svg: minimal_svg.into() });
+        drop(worker);
+
+        assert_eq!(Arc::strong_count(&shared), 1, "worker thread must exit and be joined before Drop returns");
+        let queue = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(queue.shutdown);
+        assert!(queue.pending.is_empty());
     }
 }
