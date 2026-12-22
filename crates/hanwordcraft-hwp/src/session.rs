@@ -14,6 +14,20 @@ use serde_json::{Value, json};
 use crate::HwpImportError;
 
 const MAX_UNDO_SNAPSHOTS: usize = 60;
+const UNDO_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(600);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UndoCoalesceKind {
+    Insert,
+    DeleteBackward,
+    DeleteForward,
+}
+
+struct UndoCoalesceState {
+    kind: UndoCoalesceKind,
+    expected_cursor: HwpCursor,
+    last_at: std::time::Instant,
+}
 
 /// Native Hangul container format for save/export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,6 +243,7 @@ pub struct HwpSession {
     format: HwpFormat,
     undo_stack: Vec<(u32, HwpCursor)>,
     redo_stack: Vec<(u32, HwpCursor)>,
+    undo_coalesce: Option<UndoCoalesceState>,
     dirty: bool,
     revision: u64,
 }
@@ -287,6 +302,7 @@ impl HwpSession {
             format: detect_container_format(bytes, format_hint),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            undo_coalesce: None,
             dirty: false,
             revision: 1,
         })
@@ -295,8 +311,14 @@ impl HwpSession {
     /// Resolve external linked images relative to `dir`.
     pub fn load_external_images_from(&mut self, dir: &Path) {
         if self.core.populate_external_images_from_dir(dir) > 0 {
+            self.undo_coalesce = None;
             self.revision = self.revision.saturating_add(1);
         }
+    }
+
+    /// End any active typing/deleting undo coalescing group so the next edit records a new snapshot.
+    pub fn break_undo_group(&mut self) {
+        self.undo_coalesce = None;
     }
 
     pub fn format(&self) -> HwpFormat {
@@ -516,6 +538,7 @@ impl HwpSession {
     }
 
     fn record_undo_snapshot(&mut self, snap_id: u32, saved_cursor: HwpCursor) {
+        self.undo_coalesce = None;
         for (redo_id, _) in self.redo_stack.drain(..) {
             self.core.discard_snapshot_native(redo_id);
         }
@@ -525,6 +548,38 @@ impl HwpSession {
             self.core.discard_snapshot_native(old_id);
         }
         self.finish_mutation();
+    }
+
+    fn can_coalesce(&self, kind: UndoCoalesceKind, cursor: &HwpCursor, now: std::time::Instant) -> bool {
+        if self.undo_stack.is_empty() || !self.redo_stack.is_empty() {
+            return false;
+        }
+        self.undo_coalesce.as_ref().is_some_and(|prev| {
+            prev.kind == kind && prev.expected_cursor == *cursor && now.saturating_duration_since(prev.last_at) <= UNDO_COALESCE_WINDOW
+        })
+    }
+
+    fn with_coalesced_undo<T>(
+        &mut self,
+        kind: UndoCoalesceKind,
+        coalesce_allowed: bool,
+        saved_cursor: HwpCursor,
+        f: impl FnOnce(&mut rhwp::DocumentCore) -> Result<T, HwpImportError>,
+    ) -> Result<T, HwpImportError> {
+        let now = std::time::Instant::now();
+        if coalesce_allowed && self.can_coalesce(kind, &saved_cursor, now) {
+            return match f(&mut self.core) {
+                Ok(value) => {
+                    self.finish_mutation();
+                    Ok(value)
+                }
+                Err(err) => {
+                    self.undo_coalesce = None;
+                    Err(err)
+                }
+            };
+        }
+        self.with_undo_snapshot(saved_cursor, f)
     }
 
     fn with_undo_snapshot<T>(
@@ -552,6 +607,7 @@ impl HwpSession {
 
     /// Undo the last editing action and restore its caret position.
     pub fn undo(&mut self, cursor: &mut HwpCursor) -> bool {
+        self.undo_coalesce = None;
         let Some((snap_id, saved_cursor)) = self.undo_stack.pop() else {
             return false;
         };
@@ -570,6 +626,7 @@ impl HwpSession {
 
     /// Redo the last undone action and restore its caret position.
     pub fn redo(&mut self, cursor: &mut HwpCursor) -> bool {
+        self.undo_coalesce = None;
         let Some((snap_id, saved_cursor)) = self.redo_stack.pop() else {
             return false;
         };
@@ -591,8 +648,11 @@ impl HwpSession {
         if text.is_empty() {
             return Ok(());
         }
+        let has_newline = text.contains('\n') || text.contains('\r');
+        let has_whitespace = text.chars().any(char::is_whitespace);
+        let short_typing = !has_newline && text.chars().count() <= 4;
         let saved = cursor.clone();
-        let raw = self.with_undo_snapshot(saved.clone(), |core| {
+        let raw = self.with_coalesced_undo(UndoCoalesceKind::Insert, short_typing, saved.clone(), |core| {
             let res = if let Some(cell) = &saved.cell {
                 if cell.cell_path.len() > 1 {
                     let path = cell.as_tuples();
@@ -615,6 +675,12 @@ impl HwpSession {
         })?;
         let fallback_offset = cursor.char_offset.saturating_add(text.chars().count());
         cursor.char_offset = json_usize_field(&raw, "charOffset").unwrap_or(fallback_offset);
+        if short_typing && !has_whitespace {
+            self.undo_coalesce =
+                Some(UndoCoalesceState { kind: UndoCoalesceKind::Insert, expected_cursor: cursor.clone(), last_at: std::time::Instant::now() });
+        } else {
+            self.undo_coalesce = None;
+        }
         Ok(())
     }
 
@@ -636,8 +702,13 @@ impl HwpSession {
         if cursor.char_offset > 0 {
             let saved = cursor.clone();
             let target = cursor.char_offset - 1;
-            self.with_undo_snapshot(saved.clone(), |core| delete_count_in_core(core, &saved, target, 1))?;
+            self.with_coalesced_undo(UndoCoalesceKind::DeleteBackward, true, saved.clone(), |core| delete_count_in_core(core, &saved, target, 1))?;
             cursor.char_offset = target;
+            self.undo_coalesce = Some(UndoCoalesceState {
+                kind: UndoCoalesceKind::DeleteBackward,
+                expected_cursor: cursor.clone(),
+                last_at: std::time::Instant::now(),
+            });
             return Ok(());
         }
         if let Some(cell) = cursor.cell.clone() {
@@ -678,7 +749,14 @@ impl HwpSession {
         let len = self.current_para_len(cursor);
         if cursor.char_offset < len {
             let saved = cursor.clone();
-            self.with_undo_snapshot(saved.clone(), |core| delete_count_in_core(core, &saved, saved.char_offset, 1))?;
+            self.with_coalesced_undo(UndoCoalesceKind::DeleteForward, true, saved.clone(), |core| {
+                delete_count_in_core(core, &saved, saved.char_offset, 1)
+            })?;
+            self.undo_coalesce = Some(UndoCoalesceState {
+                kind: UndoCoalesceKind::DeleteForward,
+                expected_cursor: cursor.clone(),
+                last_at: std::time::Instant::now(),
+            });
             return Ok(());
         }
         let cur_idx = self.current_para_in_group(cursor);

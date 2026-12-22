@@ -199,3 +199,48 @@ fn render_page_svg_and_rasterize_page_svg_produce_valid_bitmap() {
     let has_non_white = page.rgba_premul.chunks_exact(4).any(|px| px[0] < 250 || px[1] < 250 || px[2] < 250);
     assert!(has_non_white, "rasterized SVG page should contain visible ink");
 }
+
+#[test]
+fn consecutive_typing_and_backspace_coalesce_undo_groups() {
+    let bytes = fixture("blank2010.hwp");
+    let mut session = HwpSession::open(&bytes, None, Some(HwpFormat::Hwp)).unwrap();
+    let mut cursor = HwpCursor::default();
+
+    // Consecutive short inserts coalesce into one undo snapshot.
+    session.insert_text(&mut cursor, "a").unwrap();
+    session.insert_text(&mut cursor, "b").unwrap();
+    session.insert_text(&mut cursor, "c").unwrap();
+    assert_eq!(session.get_text_in_current_para(&cursor, 0, 32).unwrap_or_default(), "abc");
+    assert!(session.undo(&mut cursor));
+    assert_eq!(session.get_text_in_current_para(&cursor, 0, 32).unwrap_or_default(), "");
+    assert_eq!(cursor.char_offset, 0);
+
+    // Whitespace closes the word group so the next word starts a new snapshot.
+    session.insert_text(&mut cursor, "hi").unwrap();
+    session.insert_text(&mut cursor, " ").unwrap();
+    session.insert_text(&mut cursor, "yo").unwrap();
+    assert_eq!(session.get_text_in_current_para(&cursor, 0, 32).unwrap_or_default(), "hi yo");
+    assert!(session.undo(&mut cursor));
+    assert_eq!(session.get_text_in_current_para(&cursor, 0, 32).unwrap_or_default(), "hi ");
+    assert!(session.undo(&mut cursor));
+    assert_eq!(session.get_text_in_current_para(&cursor, 0, 32).unwrap_or_default(), "");
+
+    // Explicit break_undo_group splits adjacent typing.
+    session.insert_text(&mut cursor, "x").unwrap();
+    session.break_undo_group();
+    session.insert_text(&mut cursor, "y").unwrap();
+    assert!(session.undo(&mut cursor));
+    assert_eq!(session.get_text_in_current_para(&cursor, 0, 32).unwrap_or_default(), "x");
+    assert!(session.undo(&mut cursor));
+    assert_eq!(session.get_text_in_current_para(&cursor, 0, 32).unwrap_or_default(), "");
+
+    // Consecutive backspaces coalesce into one undo snapshot.
+    session.insert_text(&mut cursor, "abcd").unwrap();
+    session.break_undo_group();
+    session.delete_backward(&mut cursor).unwrap();
+    session.delete_backward(&mut cursor).unwrap();
+    session.delete_backward(&mut cursor).unwrap();
+    assert_eq!(session.get_text_in_current_para(&cursor, 0, 32).unwrap_or_default(), "a");
+    assert!(session.undo(&mut cursor));
+    assert_eq!(session.get_text_in_current_para(&cursor, 0, 32).unwrap_or_default(), "abcd");
+}

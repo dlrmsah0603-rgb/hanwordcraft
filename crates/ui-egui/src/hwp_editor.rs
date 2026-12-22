@@ -23,6 +23,7 @@ const DEFAULT_PAGE_SIZE: Vec2 = vec2(794.0, 1123.0);
 const MAX_CACHED_TEXTURES: usize = 24;
 const PAGE_GAP_Y: f32 = 16.0;
 const PAGE_MARGIN_X: f32 = 24.0;
+const ADJACENT_PAGE_DEBOUNCE_SECS: f64 = 0.25;
 
 struct CachedPageTexture {
     texture: TextureHandle,
@@ -164,6 +165,11 @@ pub(crate) struct HwpEditorState {
     raster_worker: Option<PageRasterWorker>,
     rendered_rev: u64,
     cached_cursor_rect: Option<(u64, HwpCursor, Option<HwpCursorRect>)>,
+    cached_char_props: Option<(u64, HwpCursor, HwpCharProps)>,
+    cached_para_props: Option<(u64, HwpCursor, HwpParaProps)>,
+    last_edit_time: f64,
+    last_page_count: u32,
+    page_count_changed_rev: u64,
     ime_preedit: String,
     ime_context_generation: u64,
     last_caret_move_time: f64,
@@ -175,6 +181,7 @@ pub(crate) struct HwpEditorState {
 impl HwpEditorState {
     pub(crate) fn new(session: HwpSession) -> Self {
         let rev = session.revision();
+        let page_count = session.page_count();
         Self {
             session,
             cursor: HwpCursor::default(),
@@ -187,6 +194,11 @@ impl HwpEditorState {
             raster_worker: None,
             rendered_rev: rev,
             cached_cursor_rect: None,
+            cached_char_props: None,
+            cached_para_props: None,
+            last_edit_time: -1.0,
+            last_page_count: page_count,
+            page_count_changed_rev: 0,
             ime_preedit: String::new(),
             ime_context_generation: 1,
             last_caret_move_time: 0.0,
@@ -228,18 +240,51 @@ impl HwpEditorState {
         rect
     }
 
+    fn char_props_cached(&mut self) -> HwpCharProps {
+        let rev = self.session.revision();
+        if let Some((cached_rev, cached_cur, props)) = &self.cached_char_props
+            && *cached_rev == rev
+            && *cached_cur == self.cursor
+        {
+            return props.clone();
+        }
+        let props = self.session.char_props_at(&self.cursor);
+        self.cached_char_props = Some((rev, self.cursor.clone(), props.clone()));
+        props
+    }
+
+    fn para_props_cached(&mut self) -> HwpParaProps {
+        let rev = self.session.revision();
+        if let Some((cached_rev, cached_cur, props)) = &self.cached_para_props
+            && *cached_rev == rev
+            && *cached_cur == self.cursor
+        {
+            return props.clone();
+        }
+        let props = self.session.para_props_at(&self.cursor);
+        self.cached_para_props = Some((rev, self.cursor.clone(), props.clone()));
+        props
+    }
+
     fn note_caret_moved(&mut self, time: f64) {
         self.last_caret_move_time = time;
     }
 
-    fn invalidate_cache_if_needed(&mut self) {
+    fn invalidate_cache_if_needed(&mut self, now: f64) {
         let rev = self.session.revision();
         if self.rendered_rev != rev {
             let page_count = self.session.page_count();
             self.cached_cursor_rect = None;
+            self.cached_char_props = None;
+            self.cached_para_props = None;
+            if page_count != self.last_page_count {
+                self.last_page_count = page_count;
+                self.page_count_changed_rev = rev;
+            }
             self.page_textures.retain(|&page_index, _| page_index < page_count);
             self.page_sizes.retain(|&page_index, _| page_index < page_count);
             self.in_flight.retain(|&page_index, _| page_index < page_count);
+            self.last_edit_time = now;
             self.rendered_rev = rev;
         }
     }
@@ -281,8 +326,15 @@ impl HwpEditorState {
         }
     }
 
-    fn ensure_page_texture(&mut self, ctx: &egui::Context, page_index: u32, render_scale: f32, scale_key: u32) -> Option<(&TextureHandle, Vec2)> {
-        self.invalidate_cache_if_needed();
+    fn ensure_page_texture(
+        &mut self,
+        ctx: &egui::Context,
+        page_index: u32,
+        render_scale: f32,
+        scale_key: u32,
+        now: f64,
+    ) -> Option<(&TextureHandle, Vec2)> {
+        self.invalidate_cache_if_needed(now);
         let rev = self.rendered_rev;
 
         if self.page_textures.get(&page_index).is_some_and(|entry| entry.revision == rev && entry.scale_key == scale_key) {
@@ -290,6 +342,20 @@ impl HwpEditorState {
         }
 
         if self.in_flight.get(&page_index).is_some_and(|&(r, s, _)| r == rev && s == scale_key) {
+            return self.page_textures.get(&page_index).map(|entry| (&entry.texture, entry.logical_size));
+        }
+
+        let is_active_page = page_index == self.current_page;
+        let has_cached_at_scale = self.page_textures.get(&page_index).is_some_and(|entry| entry.scale_key == scale_key);
+        let elapsed = (now - self.last_edit_time).max(0.0);
+        if !is_active_page
+            && has_cached_at_scale
+            && self.last_edit_time >= 0.0
+            && self.page_count_changed_rev != rev
+            && elapsed < ADJACENT_PAGE_DEBOUNCE_SECS
+        {
+            let remaining = (ADJACENT_PAGE_DEBOUNCE_SECS - elapsed).max(0.016);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
             return self.page_textures.get(&page_index).map(|entry| (&entry.texture, entry.logical_size));
         }
 
@@ -407,8 +473,8 @@ fn draw_toolbar_controls(app: &mut WordApp, doc_id: u64, ui: &mut Ui) -> Toolbar
     }
 
     ui.separator();
-    let char_props = state.session.char_props_at(&state.cursor);
-    let para_props = state.session.para_props_at(&state.cursor);
+    let char_props = state.char_props_cached();
+    let para_props = state.para_props_cached();
     action = draw_format_controls(&char_props, &para_props, ui, action);
 
     ui.separator();
@@ -549,7 +615,7 @@ fn apply_hwp_char_format_action(app: &mut WordApp, doc_id: u64, op: CharFormatOp
         let Some(state) = app.hwp_sessions.get_mut(&doc_id) else {
             return;
         };
-        let props = state.session.char_props_at(&state.cursor);
+        let props = state.char_props_cached();
         let range = state.selected_range();
         let props_val = match op {
             CharFormatOp::FontDelta(d) => json!({"fontSize": (props.font_size_hwp + d).clamp(500, 7200)}),
@@ -625,7 +691,7 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
     let can_focus = !app.modal_open() && !app.ui.backstage;
     let mut active_page_rect: Option<Rect> = None;
 
-    {
+    let focused_before_input = {
         let Some(state) = app.hwp_sessions.get_mut(&doc_id) else {
             return;
         };
@@ -634,11 +700,27 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
             ui.memory_mut(|m| m.request_focus(canvas_id));
             state.needs_initial_focus = false;
         }
-        state.invalidate_cache_if_needed();
+        let focused = can_focus && ui.memory(|m| m.focused() == Some(canvas_id));
+        if focused && !state.canvas_focused {
+            state.ime_context_generation = state.ime_context_generation.saturating_add(1);
+        }
+        state.canvas_focused = focused;
+        focused
+    };
+
+    if focused_before_input {
+        handle_canvas_events(app, doc_id, &ctx);
+    }
+
+    {
+        let Some(state) = app.hwp_sessions.get_mut(&doc_id) else {
+            return;
+        };
+        let now = ctx.input(|i| i.time);
+        state.invalidate_cache_if_needed(now);
         state.poll_raster_results(&ctx);
         handle_zoom_wheel(&ctx, full_rect, state);
 
-        let now = ctx.input(|i| i.time);
         let ppp = ctx.pixels_per_point();
         let render_scale = (state.zoom * ppp).clamp(0.5, 3.5);
         let scale_key = (render_scale * 100.0).round() as u32;
@@ -657,8 +739,8 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
                 let page_rect = Rect::from_min_size(pos2(row_rect.min.x + side_pad, row_rect.min.y), page_size_pt);
                 let page_response = ui.interact(page_rect, canvas_id.with(("page", page_index)), egui::Sense::click_and_drag());
 
-                if ui.is_rect_visible(page_rect.expand(page_rect.height() * 0.5)) {
-                    paint_hwp_page(&ctx, ui, state, page_index, page_rect, render_scale, scale_key);
+                if ui.is_rect_visible(page_rect.expand(page_rect.height() * 0.25)) {
+                    paint_hwp_page(ui, state, page_index, page_rect, render_scale, scale_key, now);
                     handle_page_pointer(&page_response, page_index, page_rect, state, &ctx, canvas_id, now);
                 }
 
@@ -687,11 +769,6 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
             });
         }
     }
-
-    let process_input = app.hwp_sessions.get(&doc_id).is_some_and(|s| s.canvas_focused && !app.modal_open() && !app.ui.backstage);
-    if process_input {
-        handle_canvas_events(app, doc_id, &ctx);
-    }
 }
 
 fn handle_zoom_wheel(ctx: &egui::Context, full_rect: Rect, state: &mut HwpEditorState) {
@@ -704,11 +781,11 @@ fn handle_zoom_wheel(ctx: &egui::Context, full_rect: Rect, state: &mut HwpEditor
     }
 }
 
-fn paint_hwp_page(ctx: &egui::Context, ui: &Ui, state: &mut HwpEditorState, page_index: u32, page_rect: Rect, render_scale: f32, scale_key: u32) {
+fn paint_hwp_page(ui: &Ui, state: &mut HwpEditorState, page_index: u32, page_rect: Rect, render_scale: f32, scale_key: u32, now: f64) {
     let shadow_rect = page_rect.translate(vec2(2.0, 3.0));
     ui.painter().rect_filled(shadow_rect, 2.0, Color32::from_black_alpha(32));
     ui.painter().rect_filled(page_rect, 0.0, Color32::WHITE);
-    if let Some((texture, _)) = state.ensure_page_texture(ctx, page_index, render_scale, scale_key) {
+    if let Some((texture, _)) = state.ensure_page_texture(ui.ctx(), page_index, render_scale, scale_key, now) {
         ui.painter().image(texture.id(), page_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     ui.painter().rect_stroke(page_rect, 0.0, Stroke::new(1.0, Color32::from_gray(205)), egui::StrokeKind::Outside);
@@ -734,6 +811,7 @@ fn handle_page_pointer(
             let lx = (pos.x - page_rect.min.x) / state.zoom;
             let ly = (pos.y - page_rect.min.y) / state.zoom;
             if let Some((hit, _)) = state.session.hit_test(page_index, lx, ly) {
+                state.session.break_undo_group();
                 state.cursor = hit.clone();
                 state.anchor = Some(hit);
                 state.current_page = page_index;
@@ -944,6 +1022,7 @@ fn apply_key_event(state: &mut HwpEditorState, key: egui::Key, shift: bool, now:
 }
 
 fn move_cursor_key(state: &mut HwpEditorState, key: egui::Key, shift: bool, now: f64) {
+    state.session.break_undo_group();
     if shift {
         if state.anchor.is_none() {
             state.anchor = Some(state.cursor.clone());
@@ -1099,6 +1178,7 @@ impl WordApp {
         let Some(state) = self.hwp_sessions.get_mut(&doc_id) else {
             return Ok(json!({"pasted": false}));
         };
+        state.session.break_undo_group();
         let deleted = delete_selection_if_any(state)?;
         let res = state.session.insert_text(&mut state.cursor, text).map_err(|e| e.to_string());
         if deleted || res.is_ok() {
@@ -1434,7 +1514,7 @@ mod tests {
         let rev1 = state.session.revision();
 
         // First request queues background rasterization without blocking.
-        let _ = state.ensure_page_texture(&ctx, 0, 1.0, 100);
+        let _ = state.ensure_page_texture(&ctx, 0, 1.0, 100, 1.0);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !state.page_textures.contains_key(&0) && std::time::Instant::now() < deadline {
             state.poll_raster_results(&ctx);
@@ -1453,14 +1533,14 @@ mod tests {
         let rev_after_undo = state.session.revision();
         assert!(rev_after_undo > rev1);
 
-        assert!(state.ensure_page_texture(&ctx, 0, 1.0, 100).is_some());
+        assert!(state.ensure_page_texture(&ctx, 0, 1.0, 100, 2.0).is_some());
         assert_eq!(state.page_textures.get(&0).unwrap().revision, rev_after_undo);
         assert!(state.in_flight.is_empty(), "unchanged SVG must reuse texture without queuing raster job");
 
         // Editing text changes SVG hash: stale texture is kept immediately while new revision rasterizes asynchronously.
         state.session.insert_text(&mut cur, "changed").unwrap();
         let rev_edited = state.session.revision();
-        assert!(state.ensure_page_texture(&ctx, 0, 1.0, 100).is_some(), "stale texture remains visible while re-rendering");
+        assert!(state.ensure_page_texture(&ctx, 0, 1.0, 100, 3.0).is_some(), "stale texture remains visible while re-rendering");
         assert_eq!(state.in_flight.get(&0).map(|&(r, s, _)| (r, s)), Some((rev_edited, 100)));
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1492,5 +1572,63 @@ mod tests {
         let queue = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(queue.shutdown);
         assert!(queue.pending.is_empty());
+    }
+
+    #[test]
+    fn adjacent_page_refresh_is_debounced_while_typing_on_active_page() {
+        let bytes = std::fs::read(hwp_fixture_path("111exam_social.hwp")).unwrap();
+        let session = HwpSession::open(&bytes, None, Some(HwpFormat::Hwp)).unwrap();
+        assert!(session.page_count() >= 2, "fixture must have at least 2 pages");
+        let mut state = HwpEditorState::new(session);
+        let ctx = egui::Context::default();
+        let rev0 = state.session.revision();
+
+        let _ = state.ensure_page_texture(&ctx, 0, 1.0, 100, 1.0);
+        let _ = state.ensure_page_texture(&ctx, 1, 1.0, 100, 1.0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (!state.page_textures.contains_key(&0) || !state.page_textures.contains_key(&1)) && std::time::Instant::now() < deadline {
+            state.poll_raster_results(&ctx);
+            if !state.page_textures.contains_key(&0) || !state.page_textures.contains_key(&1) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(state.page_textures.contains_key(&0) && state.page_textures.contains_key(&1));
+
+        state.current_page = 0;
+        let mut cur = HwpCursor::default();
+        state.session.insert_text(&mut cur, "a").unwrap();
+        let edited_rev = state.session.revision();
+        state.invalidate_cache_if_needed(10.0);
+
+        // Within debounce window: adjacent page returns cached texture without generating SVG or queuing work.
+        assert!(state.ensure_page_texture(&ctx, 1, 1.0, 100, 10.05).is_some());
+        assert_eq!(state.page_textures.get(&1).unwrap().revision, rev0);
+        assert!(!state.in_flight.contains_key(&1));
+
+        // After debounce window: adjacent page is refreshed (either reused via SVG hash or queued).
+        assert!(state.ensure_page_texture(&ctx, 1, 1.0, 100, 10.30).is_some());
+        let refreshed = state.page_textures.get(&1).is_some_and(|e| e.revision == edited_rev) || state.in_flight.contains_key(&1);
+        assert!(refreshed, "adjacent page should refresh once debounce window elapses");
+    }
+
+    #[test]
+    fn toolbar_props_cache_reuses_and_invalidates_on_edit() {
+        let bytes = std::fs::read(hwp_fixture_path("blank2010.hwp")).unwrap();
+        let session = HwpSession::open(&bytes, None, Some(HwpFormat::Hwp)).unwrap();
+        let mut state = HwpEditorState::new(session);
+        state.session.insert_text(&mut state.cursor, "style").unwrap();
+
+        let before = state.char_props_cached();
+        let _ = state.para_props_cached();
+        assert!(state.cached_char_props.is_some());
+        assert!(state.cached_para_props.is_some());
+
+        state.session.apply_char_format(&state.cursor, Some((0, 5)), &json!({"bold": !before.bold})).unwrap();
+        state.invalidate_cache_if_needed(1.0);
+        assert!(state.cached_char_props.is_none());
+        assert!(state.cached_para_props.is_none());
+
+        let after = state.char_props_cached();
+        assert_eq!(after.bold, !before.bold);
     }
 }
