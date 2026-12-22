@@ -112,6 +112,7 @@ pub fn graphic_draws(doc: &Document, g: &Graphic, rect: Rect, alpha: f32) -> Vec
                 rect: inside(r),
                 media: media.clone(),
                 crop: [0.0; 4],
+                link: None,
                 alpha,
                 alt: String::new(),
                 fx: Default::default(),
@@ -198,7 +199,7 @@ pub(super) fn shape_draws(rect: Rect, look: &ShapeLook, opts: &DisplayOptions, o
             stroke_width,
             effects,
             corner: extra.corner,
-            dash: extra.dash.pattern(stroke_width),
+            dash: extra.dash.pattern_with_cap(stroke_width, extra.cap),
             cap: extra.cap,
         });
         return;
@@ -237,7 +238,7 @@ pub(super) fn shape_draws(rect: Rect, look: &ShapeLook, opts: &DisplayOptions, o
             fill: if closed { fill.clone() } else { None },
             stroke,
             stroke_width: width,
-            dash: extra.dash.pattern(width),
+            dash: extra.dash.pattern_with_cap(width, extra.cap),
             cap: extra.cap,
         });
         if !closed
@@ -313,7 +314,14 @@ fn line_draws(
                 .collect();
             shorten_ends(&mut segs, ends);
             let width = path_stroke_width(stroke_width);
-            out.push(Draw::Path { segs, fill: None, stroke, stroke_width: width, dash: extra.dash.pattern(width), cap: extra.cap });
+            out.push(Draw::Path {
+                segs,
+                fill: None,
+                stroke,
+                stroke_width: width,
+                dash: extra.dash.pattern_with_cap(width, extra.cap),
+                cap: extra.cap,
+            });
         }
         None => {
             // A line's frame is its diagonal, top left to bottom right: shortened, it stays one.
@@ -331,7 +339,7 @@ fn line_draws(
                 stroke_width,
                 effects,
                 corner: None,
-                dash: extra.dash.pattern(stroke_width),
+                dash: extra.dash.pattern_with_cap(stroke_width, extra.cap),
                 cap: extra.cap,
             });
         }
@@ -509,7 +517,7 @@ fn face_runs<'a>(
     let df_face_for = |df: &std::sync::Arc<wordcraft_fonts::FontFace>, covered: &[char]| {
         if bold {
             let styled = db.face(&df.family, "Bold");
-            if styled.family.eq_ignore_ascii_case(&df.family) && covered.iter().all(|c| styled.covers(*c)) {
+            if styled.can_style_fallback(df, covered) {
                 return FaceRef::of(&styled);
             }
         }
@@ -615,13 +623,27 @@ pub(super) fn spun(spin: Spin, rect: Rect, items: Vec<Draw>, out: &mut Vec<Draw>
 /// A picture, shape or group drawn in `rect` (its unturned frame), turned by its own spin about
 /// the rect's centre; a group's members are turned inside it. `outer` is the spin it is already
 /// drawn inside (its group's). Nothing for anything else.
-pub(super) fn object_draws(o: &InlineObject, rect: Rect, outer: Spin, alpha: f32, opts: &DisplayOptions, out: &mut Vec<Draw>) {
+pub(super) fn object_draws(o: &InlineObject, rect: Rect, outer: Spin, alpha: f32, opts: &DisplayOptions, link: Option<&str>, out: &mut Vec<Draw>) {
     let own = o.frame().map(|(_, _, f)| f.spin()).unwrap_or_default();
     match o {
         InlineObject::Image { media, crop, alt, fx, .. } => {
             let alpha = alpha * fx.opacity();
             let decorative = o.is_decorative();
-            spun(own, rect, vec![Draw::Image { rect, media: media.clone(), crop: *crop, alpha, alt: alt.clone(), fx: *fx, decorative }], out)
+            spun(
+                own,
+                rect,
+                vec![Draw::Image {
+                    rect,
+                    media: media.clone(),
+                    crop: *crop,
+                    link: link.map(str::to_owned),
+                    alpha,
+                    alt: alt.clone(),
+                    fx: *fx,
+                    decorative,
+                }],
+                out,
+            )
         }
         InlineObject::Shape { kind, fill, stroke, stroke_width, effects, freeform, extra, .. } => {
             let effects = effects_in(*effects, own.within(outer));
@@ -656,7 +678,7 @@ pub(super) fn object_draws(o: &InlineObject, rect: Rect, outer: Spin, alpha: f32
                 if c.frame().is_some_and(|(_, _, f)| f.hidden) {
                     continue;
                 }
-                object_draws(c, Rect::new(x, y, w, h), own.within(outer), alpha, opts, &mut members);
+                object_draws(c, Rect::new(x, y, w, h), own.within(outer), alpha, opts, None, &mut members);
             }
             match o.canvas_style() {
                 // A Drawing Canvas: its background and outline, then its members clipped to its
@@ -676,6 +698,7 @@ pub(super) fn object_draws(o: &InlineObject, rect: Rect, outer: Spin, alpha: f32
                         rect: Rect::new(rect.x + r[0] * sx, rect.y + r[1] * sy, r[2] * sx, r[3] * sy),
                         media: media.clone(),
                         crop: [0.0; 4],
+                        link: None,
                         alpha,
                         alt: String::new(),
                         fx: Default::default(),
