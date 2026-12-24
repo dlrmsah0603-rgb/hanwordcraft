@@ -1994,12 +1994,13 @@ fn compare_ignores_whether_a_field_shows_its_code() {
 
 #[test]
 fn compare_reads_field_codes_the_way_field_words_does() {
-    // `REF "a"b` and `REF "a" b` are the same words, so the field is unchanged; and `fields`,
-    // always compared, is not reported as not honoured.
+    // `REF "a"b` and `REF "a" b` are the same words, so the field is unchanged (it has no result:
+    // only then is its code compared); and `fields`, always compared, is not reported as not
+    // honoured.
     fn with_ref(instr: &str, text: &str) -> Session {
         let mut s = Session::new(Document::from_text(text));
         s.run("caret.set", &json!({"pos": Pos::body(0, text.len())})).unwrap();
-        s.run("insert.field", &json!({"instr": instr, "result": "Same"})).unwrap();
+        s.run("insert.field", &json!({"instr": instr, "result": ""})).unwrap();
         s
     }
     let rev_path = std::env::temp_dir().join(format!("wc-compare-field-words-{}.docx", std::process::id()));
@@ -2067,6 +2068,45 @@ fn compare_keeps_the_revised_instruction_of_a_field_whose_result_is_unchanged() 
     let reopened = crate::io::open_path(&out).unwrap();
     let _ = std::fs::remove_file(&out);
     assert_eq!(fields(&reopened), want);
+}
+
+#[test]
+fn compare_keeps_a_revised_field_code_unmarked_beside_a_word_edit() {
+    // Only the IF field's condition changed and it still shows "Done", so an edit elsewhere in the
+    // paragraph is the only tracked change, and the field has the revised code (#11715).
+    fn with_if(instr: &str, text: &str) -> Document {
+        let mut d = Document::from_text(text);
+        let field = InlineObject::Field { instr: instr.into(), result: "Done".into(), locked: false, dirty: false, code: false, form: String::new() };
+        d.para_mut(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap().insert_object("Status: ".len(), field, &Default::default()).unwrap();
+        d
+    }
+    /// The body's fields: code, deleted, inserted.
+    fn fields(d: &Document) -> Vec<(String, bool, bool)> {
+        let p = d.para(StoryRef::Body, &wordcraft_doc::Path::top(0)).unwrap();
+        p.objects_with_offsets()
+            .filter_map(|(off, o)| match o {
+                InlineObject::Field { instr, .. } => {
+                    let c = p.props_of_char(off);
+                    Some((instr.trim().to_string(), c.del.is_some(), c.ins.is_some()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+    let revised = r#"IF 2 = 2 "Done" "Open""#;
+    let path = std::env::temp_dir().join(format!("wc-compare-if-edit-{}.docx", std::process::id()));
+    crate::io::save_path(&path, &with_if(revised, "Status:  tomorrow.")).unwrap();
+    let mut s = Session::new(with_if(r#"IF 1 = 1 "Done" "Open""#, "Status:  today."));
+    let r = s.run("review.compare", &json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(r.unwrap()["changes"], 1);
+    assert_eq!(fields(&s.doc), [(revised.to_string(), false, false)]);
+    for (then, text) in [("review.acceptAll", "Status: Done tomorrow."), ("review.rejectAll", "Status: Done today.")] {
+        let mut s = Session::new(s.doc.clone());
+        s.run(then, &json!({})).unwrap();
+        assert_eq!(s.doc.plain_text(StoryRef::Body), text, "{then}");
+        assert_eq!(fields(&s.doc), [(revised.to_string(), false, false)], "{then}");
+    }
 }
 
 #[test]
@@ -4437,4 +4477,66 @@ fn compare_explicit_word_level_is_honoured_for_cjk_paragraphs() {
     assert!(deleted.contains("三"), "the original paragraph is deleted as one word, got {deleted:?}");
     assert!(inserted.contains("四"), "the revised paragraph is inserted as one word, got {inserted:?}");
     assert!(!unmarked.contains("会议"), "word level leaves no character-matched fragment unmarked, got {unmarked:?}");
+}
+
+/// #11097: editing the paragraph that ends a section keeps its break, header and page setup.
+#[test]
+fn compare_keeps_the_section_break_of_an_edited_paragraph() {
+    use wordcraft_doc::{Path, props::PropChange, section::SectionProps};
+    let tmp = TempTestDir::new("wc-compare-edited-section");
+    let mut parts = Document::from_text("");
+    let sects = [(40.0, "H1"), (50.0, "H2"), (60.0, "H3")].map(|(margin_left, header)| {
+        let mut x = SectionProps { margin_left, ..Default::default() };
+        x.headers.default = Some(parts.add_part(wordcraft_doc::PartKind::Header, Document::from_text(header).body));
+        x
+    });
+    let build = |text: &str, [first, middle, last]: [SectionProps; 3]| {
+        let mut doc = Document::from_text(text);
+        doc.parts = parts.parts.clone();
+        doc.para_mut(StoryRef::Body, &Path::top(0)).unwrap().section = Some(Box::new(first));
+        doc.para_mut(StoryRef::Body, &Path::top(1)).unwrap().section = Some(Box::new(middle));
+        doc.last_section = last;
+        doc
+    };
+    // Command, formatting, plain revised text, margin before an already pending change, and the
+    // middle section's margin after Accept All and after Reject All.
+    for (command, formatting, plain, pending, accepted, rejected) in [
+        ("review.compare", true, false, None, 90.0, 50.0),
+        ("review.compare", false, false, None, 50.0, 50.0),
+        ("review.combine", true, false, Some(30.0), 50.0, 30.0),
+        ("review.compare", true, true, None, 50.0, 50.0),
+    ] {
+        for (then, margin) in [("review.acceptAll", accepted), ("review.rejectAll", rejected)] {
+            let mut original = build("First\nSecond old\nThird", sects.clone());
+            let mut revised = sects.clone();
+            if let Some(margin_left) = pending {
+                original.revisions.push(crate::cmd::made_revision(wordcraft_doc::RevisionKind::Format, "Ann".into(), crate::cmd::now_iso()));
+                let old = SectionProps { margin_left, ..sects[1].clone() };
+                original.para_mut(StoryRef::Body, &Path::top(1)).unwrap().section.as_mut().unwrap().fmt_change = PropChange::boxed(0, old);
+            } else {
+                revised[1].margin_left = 90.0;
+            }
+            revised[1].headers = sects[0].headers;
+            let path = tmp.path("revised.docx");
+            crate::io::save_path(&path, &build("First\nSecond new\nThird", revised)).unwrap();
+            let mut args = json!({"path": path.to_string_lossy(), "formatting": formatting});
+            if plain {
+                // Both broken paragraphs are edited: plain text carries no breaks of its own.
+                args = json!({"text": "First new\nSecond new\nThird"});
+            }
+            let mut s = Session::new(original);
+            s.run(command, &args).unwrap();
+            if pending.is_none() && formatting && !plain {
+                let out = tmp.path("result.docx");
+                s.run("file.saveAs", &json!({"path": out.to_string_lossy()})).unwrap();
+                s = Session::new(crate::io::open_path(&out).unwrap());
+            }
+            s.run(then, &json!({})).unwrap();
+            let got: Vec<(f32, String)> = (s.doc.sections().iter())
+                .map(|(_, x)| (x.margin_left, x.headers.default.map(|id| s.doc.plain_text(StoryRef::Part(id))).unwrap_or_default()))
+                .collect();
+            let want = [(40.0, "H1".to_string()), (margin, "H2".to_string()), (60.0, "H3".to_string())];
+            assert_eq!(got, want, "{command} formatting={formatting} plain={plain} {then}");
+        }
+    }
 }
