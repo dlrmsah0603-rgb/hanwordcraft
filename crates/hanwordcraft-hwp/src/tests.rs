@@ -193,7 +193,8 @@ fn render_page_svg_and_rasterize_page_svg_produce_valid_bitmap() {
     let session = HwpSession::open(&bytes, None, None).unwrap();
     let svg = session.render_page_svg(0).unwrap();
     assert!(!svg.is_empty());
-    let page = rasterize_page_svg(0, &svg, 1.0).unwrap();
+    let (page, timings) = rasterize_page_svg_timed(0, &svg, 1.0).unwrap();
+    assert!(timings.usvg_parse_ms >= 0.0 && timings.resvg_render_ms >= 0.0);
     assert!(page.width_px > 0 && page.height_px > 0);
     assert_eq!(page.rgba_premul.len(), (page.width_px * page.height_px * 4) as usize);
     let has_non_white = page.rgba_premul.chunks_exact(4).any(|px| px[0] < 250 || px[1] < 250 || px[2] < 250);

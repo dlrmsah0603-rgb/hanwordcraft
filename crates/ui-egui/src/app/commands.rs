@@ -298,9 +298,6 @@ impl WordApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(r) = self.hwp_intercept_command(id, &params) {
-            if let Err(e) = &r {
-                self.status(e.clone());
-            }
             return r;
         }
         // Web: saving and exporting become downloads.
@@ -464,9 +461,7 @@ impl WordApp {
             self.sync_document();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if r.is_ok() && id == "file.open" {
-            self.attach_hwp_session_after_open(&params);
-        }
+        self.maybe_attach_hwp_after_command(id, &params, r.is_ok());
         if let Ok(v) = &r {
             self.note_file_on_disk(id, &params, v);
         }

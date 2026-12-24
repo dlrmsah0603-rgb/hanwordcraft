@@ -4150,7 +4150,7 @@ dependencies = [
 
 [[package]]
 name = "hanwordcraft-hwp"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "log",
  "resvg 0.47.0",

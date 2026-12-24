@@ -10,9 +10,15 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use craft::host::PickRequest;
+use craft::keymap::CommandRef;
+use craft::ui::contract::overlay::Anchor;
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Trigger};
+use craft::ui::display::Divider;
+use craft::ui::menu::{Menu, MenuItem};
 use egui::{Color32, ColorImage, Rect, Stroke, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2};
 use hanwordcraft_hwp::{
-    HwpCharProps, HwpCursor, HwpCursorRect, HwpFormat, HwpParaProps, HwpSession, RenderedHwpPage, is_hwp_path, rasterize_page_svg,
+    HwpCharProps, HwpCursor, HwpCursorRect, HwpFormat, HwpParaProps, HwpSession, RenderedHwpPage, hwp_perf_enabled, is_hwp_path, log_hwp_perf,
+    rasterize_page_svg_timed,
 };
 use serde_json::{Value, json};
 
@@ -100,7 +106,20 @@ impl PageRasterWorker {
                         };
                         job
                     };
-                    if let Ok(page) = rasterize_page_svg(job.page_index, &job.svg, job.scale) {
+                    if let Ok((page, timings)) = rasterize_page_svg_timed(job.page_index, &job.svg, job.scale) {
+                        if hwp_perf_enabled() {
+                            log_hwp_perf(format_args!(
+                                "raster page={} rev={} scale={:.2} px={}x{} usvg={:.2}ms resvg={:.2}ms total={:.2}ms",
+                                job.page_index,
+                                job.revision,
+                                job.scale,
+                                page.width_px,
+                                page.height_px,
+                                timings.usvg_parse_ms,
+                                timings.resvg_render_ms,
+                                timings.usvg_parse_ms + timings.resvg_render_ms,
+                            ));
+                        }
                         let result = RasterResult {
                             page_index: job.page_index,
                             scale_key: job.scale_key,
@@ -176,6 +195,8 @@ pub(crate) struct HwpEditorState {
     canvas_focused: bool,
     needs_initial_focus: bool,
     canvas_id: Option<egui::Id>,
+    context_menu_open: bool,
+    context_menu_at: Option<egui::Pos2>,
 }
 
 impl HwpEditorState {
@@ -205,6 +226,8 @@ impl HwpEditorState {
             canvas_focused: false,
             needs_initial_focus: true,
             canvas_id: None,
+            context_menu_open: false,
+            context_menu_at: None,
         }
     }
 
@@ -312,10 +335,21 @@ impl HwpEditorState {
             if self.page_textures.get(&res.page_index).is_some_and(|entry| entry.revision > res.revision) {
                 continue;
             }
+            let upload_start = hwp_perf_enabled().then(std::time::Instant::now);
             let size = [res.page.width_px as usize, res.page.height_px as usize];
             let image = ColorImage::from_rgba_premultiplied(size, &res.page.rgba_premul);
             let name = format!("hwp-page-{}-{}-{}", res.page_index, res.scale_key, res.revision);
             let texture = ctx.load_texture(name, image, TextureOptions::LINEAR);
+            if let Some(t0) = upload_start {
+                log_hwp_perf(format_args!(
+                    "upload page={} rev={} px={}x{} gpu_upload={:.2}ms",
+                    res.page_index,
+                    res.revision,
+                    res.page.width_px,
+                    res.page.height_px,
+                    t0.elapsed().as_secs_f64() * 1000.0
+                ));
+            }
             let logical_size = vec2(res.page.logical_width, res.page.logical_height);
             self.page_sizes.insert(res.page_index, logical_size);
             self.evict_distant_textures(res.page_index);
@@ -359,12 +393,26 @@ impl HwpEditorState {
             return self.page_textures.get(&page_index).map(|entry| (&entry.texture, entry.logical_size));
         }
 
+        let svg_start = hwp_perf_enabled().then(std::time::Instant::now);
         let Ok(svg) = self.session.render_page_svg(page_index) else {
             return self.page_textures.get(&page_index).map(|entry| (&entry.texture, entry.logical_size));
         };
+        let hash_start = svg_start.map(|_| std::time::Instant::now());
         let svg_hash = hash_svg(&svg);
+        let reused = self.page_textures.get(&page_index).is_some_and(|entry| entry.svg_hash == svg_hash && entry.scale_key == scale_key);
+        if let (Some(t0), Some(t1)) = (svg_start, hash_start) {
+            let t2 = std::time::Instant::now();
+            log_hwp_perf(format_args!(
+                "svg page={} rev={} bytes={} svg={:.2}ms hash={:.2}ms reused={reused}",
+                page_index,
+                rev,
+                svg.len(),
+                t1.saturating_duration_since(t0).as_secs_f64() * 1000.0,
+                t2.saturating_duration_since(t1).as_secs_f64() * 1000.0,
+            ));
+        }
 
-        if self.page_textures.get(&page_index).is_some_and(|entry| entry.svg_hash == svg_hash && entry.scale_key == scale_key) {
+        if reused {
             if let Some(entry) = self.page_textures.get_mut(&page_index) {
                 entry.revision = rev;
             }
@@ -380,11 +428,30 @@ impl HwpEditorState {
             return self.page_textures.get(&page_index).map(|entry| (&entry.texture, entry.logical_size));
         }
 
-        if let Ok(rendered) = rasterize_page_svg(page_index, &svg, render_scale) {
+        if let Ok((rendered, timings)) = rasterize_page_svg_timed(page_index, &svg, render_scale) {
+            if hwp_perf_enabled() {
+                log_hwp_perf(format_args!(
+                    "raster page={page_index} rev={rev} scale={render_scale:.2} px={}x{} usvg={:.2}ms resvg={:.2}ms total={:.2}ms sync_fallback=true",
+                    rendered.width_px,
+                    rendered.height_px,
+                    timings.usvg_parse_ms,
+                    timings.resvg_render_ms,
+                    timings.usvg_parse_ms + timings.resvg_render_ms,
+                ));
+            }
+            let upload_start = hwp_perf_enabled().then(std::time::Instant::now);
             let size = [rendered.width_px as usize, rendered.height_px as usize];
             let image = ColorImage::from_rgba_premultiplied(size, &rendered.rgba_premul);
             let name = format!("hwp-page-{page_index}-{scale_key}-{rev}");
             let texture = ctx.load_texture(name, image, TextureOptions::LINEAR);
+            if let Some(t0) = upload_start {
+                log_hwp_perf(format_args!(
+                    "upload page={page_index} rev={rev} px={}x{} gpu_upload={:.2}ms",
+                    rendered.width_px,
+                    rendered.height_px,
+                    t0.elapsed().as_secs_f64() * 1000.0
+                ));
+            }
             let logical_size = vec2(rendered.logical_width, rendered.logical_height);
             self.page_sizes.insert(page_index, logical_size);
             self.evict_distant_textures(page_index);
@@ -687,9 +754,10 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
 
     let canvas_id = ui.make_persistent_id(("hwp_native_canvas", doc_id));
     // Register `canvas_id` as a focusable widget every frame so egui retains focus on it across frames.
-    let _ = ui.interact(full_rect, canvas_id, egui::Sense::focusable_noninteractive());
+    let canvas_response = ui.interact(full_rect, canvas_id, egui::Sense::focusable_noninteractive());
     let can_focus = !app.modal_open() && !app.ui.backstage;
     let mut active_page_rect: Option<Rect> = None;
+    let mut secondary_click_pos: Option<egui::Pos2> = None;
 
     let focused_before_input = {
         let Some(state) = app.hwp_sessions.get_mut(&doc_id) else {
@@ -705,7 +773,7 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
             state.ime_context_generation = state.ime_context_generation.saturating_add(1);
         }
         state.canvas_focused = focused;
-        focused
+        focused && !state.context_menu_open
     };
 
     if focused_before_input {
@@ -742,6 +810,25 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
                 if ui.is_rect_visible(page_rect.expand(page_rect.height() * 0.25)) {
                     paint_hwp_page(ui, state, page_index, page_rect, render_scale, scale_key, now);
                     handle_page_pointer(&page_response, page_index, page_rect, state, &ctx, canvas_id, now);
+                    if page_response.secondary_clicked() {
+                        ctx.memory_mut(|m| m.request_focus(canvas_id));
+                        let pos = page_response.interact_pointer_pos().or_else(|| ctx.input(|i| i.pointer.interact_pos()));
+                        if state.selected_range().is_none()
+                            && let Some(p) = pos
+                        {
+                            let lx = (p.x - page_rect.min.x) / state.zoom;
+                            let ly = (p.y - page_rect.min.y) / state.zoom;
+                            if let Some((hit, _)) = state.session.hit_test(page_index, lx, ly) {
+                                state.session.break_undo_group();
+                                state.cursor = hit;
+                                state.clear_selection();
+                                state.current_page = page_index;
+                                state.ime_preedit.clear();
+                                state.note_caret_moved(now);
+                            }
+                        }
+                        secondary_click_pos = pos;
+                    }
                 }
 
                 if let Some(cr) = cursor_rect
@@ -768,6 +855,77 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
                 o.ime = Some(egui::output::IMEOutput::new(canvas_id, state.ime_context_generation, egui::IMEPurpose::Normal, p_rect, caret_screen));
             });
         }
+    }
+
+    show_hwp_context_menu(app, doc_id, ui, &canvas_response, secondary_click_pos);
+}
+
+fn context_menu_row(ui: &mut Ui, label: &str, cmd_id: &'static str, enabled: bool, picked: &mut Option<&'static str>) {
+    let resolved = craft::ui::runtime::commands::resolve(ui.ctx(), CommandRef::new(cmd_id));
+    let mut row = MenuItem::new(tl!(label).to_string()).enabled(enabled);
+    if let Some(chord) = &resolved.chord {
+        row = row.shortcut(chord.display(craft::ui::runtime::windows::os_of(ui.ctx())));
+    }
+    if row.show(ui).ran {
+        *picked = Some(cmd_id);
+    }
+}
+
+fn show_hwp_context_menu(app: &mut WordApp, doc_id: u64, ui: &mut Ui, opener: &egui::Response, open_at: Option<egui::Pos2>) {
+    let blocked = app.modal_open() || app.ui.backstage;
+    let (mut open, at, can_undo, can_redo, has_selection) = {
+        let Some(state) = app.hwp_sessions.get_mut(&doc_id) else {
+            return;
+        };
+        if let Some(pos) = open_at {
+            state.context_menu_open = true;
+            state.context_menu_at = Some(pos);
+        }
+        if !state.context_menu_open || blocked {
+            state.context_menu_open = false;
+            state.context_menu_at = None;
+            return;
+        }
+        let at = state.context_menu_at.unwrap_or_else(|| opener.rect.left_top());
+        (state.context_menu_open, at, state.session.can_undo(), state.session.can_redo(), state.selected_range().is_some())
+    };
+
+    let mut picked: Option<&'static str> = None;
+    let menu = Menu::new(tl!("Context Menu").to_string()).opened_by(opener, Trigger::Manual).anchor(Anchor::Point(at)).open(Bind::bound(&mut open));
+    let _ = menu.show(ui, |ui, _cx| {
+        context_menu_row(ui, "Undo", "edit.undo", can_undo, &mut picked);
+        context_menu_row(ui, "Redo", "edit.redo", can_redo, &mut picked);
+        let _ = Divider::horizontal().show(ui);
+        context_menu_row(ui, "Cut", "edit.cut", has_selection, &mut picked);
+        context_menu_row(ui, "Copy", "edit.copy", has_selection, &mut picked);
+        context_menu_row(ui, "Paste", "edit.paste", true, &mut picked);
+        let _ = Divider::horizontal().show(ui);
+        context_menu_row(ui, "Bold", "format.bold", true, &mut picked);
+        context_menu_row(ui, "Italic", "format.italic", true, &mut picked);
+        context_menu_row(ui, "Underline", "format.underline", true, &mut picked);
+        context_menu_row(ui, "Strikethrough", "format.strike", true, &mut picked);
+        let _ = Divider::horizontal().show(ui);
+        context_menu_row(ui, "Left", "para.alignLeft", true, &mut picked);
+        context_menu_row(ui, "Center", "para.alignCenter", true, &mut picked);
+        context_menu_row(ui, "Right", "para.alignRight", true, &mut picked);
+        context_menu_row(ui, "Justify", "para.alignJustify", true, &mut picked);
+    });
+
+    if let Some(state) = app.hwp_sessions.get_mut(&doc_id) {
+        state.context_menu_open = open;
+        if !open {
+            state.context_menu_at = None;
+        }
+    }
+
+    if let Some(cmd) = picked {
+        if let Some(state) = app.hwp_sessions.get_mut(&doc_id) {
+            state.context_menu_open = false;
+            state.context_menu_at = None;
+        }
+        let _ = app.run(cmd, json!({}));
+        refocus_hwp_canvas(app, doc_id, ui.ctx());
+        ui.ctx().request_repaint();
     }
 }
 
@@ -1117,7 +1275,8 @@ impl WordApp {
         match id {
             "edit.undo" => Some((state.session.can_undo(), None)),
             "edit.redo" => Some((state.session.can_redo(), None)),
-            "file.save" | "file.saveAs" | "file.exportPdf" | "edit.copy" | "edit.paste" | "edit.pasteText" | "format.bold" | "format.italic"
+            "edit.cut" | "edit.copy" => Some((state.selected_range().is_some(), None)),
+            "file.save" | "file.saveAs" | "file.exportPdf" | "edit.paste" | "edit.pasteText" | "format.bold" | "format.italic"
             | "format.underline" | "format.strike" | "para.alignLeft" | "para.alignCenter" | "para.alignRight" | "para.alignJustify" => {
                 Some((true, None))
             }
@@ -1131,22 +1290,34 @@ impl WordApp {
             return None;
         }
         let doc_id = self.session.document_id();
-        match id {
-            "file.save" | "file.saveAs" => Some(self.hwp_save_command(doc_id, id == "file.saveAs", params)),
-            "file.exportPdf" => Some(self.hwp_export_pdf_command(doc_id, params)),
-            "edit.undo" => Some(self.hwp_undo_redo(doc_id, true)),
-            "edit.redo" => Some(self.hwp_undo_redo(doc_id, false)),
-            "edit.copy" => Some(self.hwp_copy_command(doc_id)),
-            "edit.paste" | "edit.pasteText" => Some(self.hwp_paste_command(doc_id, params)),
-            "format.bold" => Some(self.hwp_shortcut_char_format(doc_id, CharFormatOp::ToggleBold)),
-            "format.italic" => Some(self.hwp_shortcut_char_format(doc_id, CharFormatOp::ToggleItalic)),
-            "format.underline" => Some(self.hwp_shortcut_char_format(doc_id, CharFormatOp::ToggleUnderline)),
-            "format.strike" => Some(self.hwp_shortcut_char_format(doc_id, CharFormatOp::ToggleStrike)),
-            "para.alignLeft" => Some(self.hwp_shortcut_align(doc_id, "left")),
-            "para.alignCenter" => Some(self.hwp_shortcut_align(doc_id, "center")),
-            "para.alignRight" => Some(self.hwp_shortcut_align(doc_id, "right")),
-            "para.alignJustify" => Some(self.hwp_shortcut_align(doc_id, "justify")),
-            _ => None,
+        let res = match id {
+            "file.save" | "file.saveAs" => self.hwp_save_command(doc_id, id == "file.saveAs", params),
+            "file.exportPdf" => self.hwp_export_pdf_command(doc_id, params),
+            "edit.undo" => self.hwp_undo_redo(doc_id, true),
+            "edit.redo" => self.hwp_undo_redo(doc_id, false),
+            "edit.cut" => self.hwp_cut_command(doc_id),
+            "edit.copy" => self.hwp_copy_command(doc_id),
+            "edit.paste" | "edit.pasteText" => self.hwp_paste_command(doc_id, params),
+            "format.bold" => self.hwp_shortcut_char_format(doc_id, CharFormatOp::ToggleBold),
+            "format.italic" => self.hwp_shortcut_char_format(doc_id, CharFormatOp::ToggleItalic),
+            "format.underline" => self.hwp_shortcut_char_format(doc_id, CharFormatOp::ToggleUnderline),
+            "format.strike" => self.hwp_shortcut_char_format(doc_id, CharFormatOp::ToggleStrike),
+            "para.alignLeft" => self.hwp_shortcut_align(doc_id, "left"),
+            "para.alignCenter" => self.hwp_shortcut_align(doc_id, "center"),
+            "para.alignRight" => self.hwp_shortcut_align(doc_id, "right"),
+            "para.alignJustify" => self.hwp_shortcut_align(doc_id, "justify"),
+            _ => return None,
+        };
+        if let Err(e) = &res {
+            self.status(e.clone());
+        }
+        Some(res)
+    }
+
+    /// Attach or detach `HwpEditorState` when `file.open` succeeds.
+    pub(crate) fn maybe_attach_hwp_after_command(&mut self, id: &str, params: &Value, ok: bool) {
+        if ok && id == "file.open" {
+            self.attach_hwp_session_after_open(params);
         }
     }
 
@@ -1162,12 +1333,40 @@ impl WordApp {
         Ok(json!({"changed": changed}))
     }
 
-    fn hwp_copy_command(&self, doc_id: u64) -> Result<Value, String> {
-        let Some(state) = self.hwp_sessions.get(&doc_id) else {
+    fn hwp_copy_command(&mut self, doc_id: u64) -> Result<Value, String> {
+        let text = self
+            .hwp_sessions
+            .get(&doc_id)
+            .and_then(|state| state.selected_range().and_then(|(s, e)| state.session.get_text_in_current_para(&state.cursor, s, e)))
+            .unwrap_or_default();
+        let val = json!({"text": text});
+        if !text.is_empty()
+            && let Some(ctx) = self.ctx.clone()
+        {
+            crate::system_clipboard::put_result(self, &ctx, &val);
+        }
+        Ok(val)
+    }
+
+    fn hwp_cut_command(&mut self, doc_id: u64) -> Result<Value, String> {
+        let Some(state) = self.hwp_sessions.get_mut(&doc_id) else {
             return Ok(json!({"text": ""}));
         };
-        let text = state.selected_range().and_then(|(s, e)| state.session.get_text_in_current_para(&state.cursor, s, e)).unwrap_or_default();
-        Ok(json!({"text": text}))
+        let Some((s, e)) = state.selected_range() else {
+            return Ok(json!({"text": ""}));
+        };
+        let text = state.session.get_text_in_current_para(&state.cursor, s, e).unwrap_or_default();
+        state.session.break_undo_group();
+        let _ = delete_selection_if_any(state)?;
+        self.session.dirty = state.session.is_dirty();
+        let val = json!({"text": text});
+        if let Some(ctx) = self.ctx.clone() {
+            if !text.is_empty() {
+                crate::system_clipboard::put_result(self, &ctx, &val);
+            }
+            ctx.request_repaint();
+        }
+        Ok(val)
     }
 
     fn hwp_paste_command(&mut self, doc_id: u64, params: &Value) -> Result<Value, String> {
@@ -1630,5 +1829,65 @@ mod tests {
 
         let after = state.char_props_cached();
         assert_eq!(after.bold, !before.bold);
+    }
+
+    #[test]
+    fn hwp_cut_and_copy_commands_respect_selection_and_update_document() {
+        let (mut app, doc_id) = open_hwp_app("blank2010.hwp");
+        {
+            let state = app.hwp_sessions.get_mut(&doc_id).unwrap();
+            state.session.insert_text(&mut state.cursor, "hello world").unwrap();
+        }
+        assert_eq!(app.hwp_command_gate("edit.cut"), Some((false, None)));
+        assert_eq!(app.hwp_command_gate("edit.copy"), Some((false, None)));
+
+        {
+            let state = app.hwp_sessions.get_mut(&doc_id).unwrap();
+            state.anchor = Some(HwpCursor { section_idx: 0, para_idx: 0, char_offset: 0, cell: None });
+            state.cursor = HwpCursor { section_idx: 0, para_idx: 0, char_offset: 5, cell: None };
+        }
+        assert_eq!(app.hwp_command_gate("edit.cut"), Some((true, None)));
+        assert_eq!(app.hwp_command_gate("edit.copy"), Some((true, None)));
+
+        let copied = app.run("edit.copy", json!({})).unwrap();
+        assert_eq!(copied.get("text").and_then(Value::as_str), Some("hello"));
+        assert_eq!(
+            app.hwp_sessions.get(&doc_id).unwrap().session.get_text_in_current_para(&HwpCursor::default(), 0, 32).unwrap_or_default(),
+            "hello world"
+        );
+
+        let cut = app.run("edit.cut", json!({})).unwrap();
+        assert_eq!(cut.get("text").and_then(Value::as_str), Some("hello"));
+        let state = app.hwp_sessions.get(&doc_id).unwrap();
+        assert_eq!(state.selected_range(), None);
+        assert_eq!(state.session.get_text_in_current_para(&HwpCursor::default(), 0, 32).unwrap_or_default(), " world");
+        assert!(app.is_hwp_dirty());
+    }
+
+    #[test]
+    fn hwp_context_menu_opens_and_renders_without_panicking() {
+        let (mut app, doc_id) = open_hwp_app("blank2010.hwp");
+        {
+            let state = app.hwp_sessions.get_mut(&doc_id).unwrap();
+            state.session.insert_text(&mut state.cursor, "hello").unwrap();
+            assert!(!state.context_menu_open);
+        }
+
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        crate::test_harness::frames(&mut h, 2);
+        {
+            let state = h.state_mut().hwp_sessions.get_mut(&doc_id).unwrap();
+            state.context_menu_open = true;
+            state.context_menu_at = Some(pos2(200.0, 200.0));
+        }
+        crate::test_harness::frames(&mut h, 2);
+        assert!(h.state().hwp_sessions.get(&doc_id).is_some_and(|s| s.context_menu_open));
     }
 }

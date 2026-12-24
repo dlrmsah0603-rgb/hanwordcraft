@@ -248,10 +248,39 @@ pub struct HwpSession {
     revision: u64,
 }
 
-/// Rasterize an SVG page (produced by [`HwpSession::render_page_svg`]) into a premultiplied RGBA8 bitmap.
-pub fn rasterize_page_svg(page_index: u32, svg: &str, scale: f32) -> Result<RenderedHwpPage, HwpImportError> {
+/// Sub-stage timings for pure-Rust SVG parsing and rasterization.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RasterTimings {
+    pub usvg_parse_ms: f64,
+    pub resvg_render_ms: f64,
+}
+
+fn perf_env_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("HANWORDCRAFT_HWP_PERF").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")))
+}
+
+/// Whether opt-in HWP pipeline timing logs are active (`HANWORDCRAFT_HWP_PERF=1` or `debug` log level).
+pub fn hwp_perf_enabled() -> bool {
+    perf_env_enabled() || log::log_enabled!(log::Level::Debug)
+}
+
+/// Emit a `[hwp-perf]` timing line via `info!` when `HANWORDCRAFT_HWP_PERF=1`, else `debug!`.
+pub fn log_hwp_perf(msg: std::fmt::Arguments<'_>) {
+    if perf_env_enabled() {
+        log::info!("[hwp-perf] {msg}");
+    } else if log::log_enabled!(log::Level::Debug) {
+        log::debug!("[hwp-perf] {msg}");
+    }
+}
+
+/// Rasterize an SVG page (produced by [`HwpSession::render_page_svg`]) into a premultiplied RGBA8 bitmap,
+/// returning separate `usvg` parse and `resvg` render timings.
+pub fn rasterize_page_svg_timed(page_index: u32, svg: &str, scale: f32) -> Result<(RenderedHwpPage, RasterTimings), HwpImportError> {
+    let t0 = hwp_perf_enabled().then(std::time::Instant::now);
     let options = usvg::Options { fontdb: shared_fontdb(), ..Default::default() };
     let tree = usvg::Tree::from_str(svg, &options).map_err(|e| HwpImportError::Parse(format!("SVG parse error: {e}")))?;
+    let t1 = t0.map(|_| std::time::Instant::now());
     let logical_width = tree.size().width().max(1.0);
     let logical_height = tree.size().height().max(1.0);
     let clamped_scale = scale.clamp(0.25, 4.0);
@@ -262,8 +291,23 @@ pub fn rasterize_page_svg(page_index: u32, svg: &str, scale: f32) -> Result<Rend
     pixmap.fill(tiny_skia::Color::WHITE);
     let transform = tiny_skia::Transform::from_scale(width_px as f32 / logical_width, height_px as f32 / logical_height);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
+    let timings = match (t0, t1) {
+        (Some(start), Some(parsed)) => {
+            let done = std::time::Instant::now();
+            RasterTimings {
+                usvg_parse_ms: parsed.saturating_duration_since(start).as_secs_f64() * 1000.0,
+                resvg_render_ms: done.saturating_duration_since(parsed).as_secs_f64() * 1000.0,
+            }
+        }
+        _ => RasterTimings::default(),
+    };
 
-    Ok(RenderedHwpPage { page_index, width_px, height_px, logical_width, logical_height, rgba_premul: pixmap.take() })
+    Ok((RenderedHwpPage { page_index, width_px, height_px, logical_width, logical_height, rgba_premul: pixmap.take() }, timings))
+}
+
+/// Rasterize an SVG page (produced by [`HwpSession::render_page_svg`]) into a premultiplied RGBA8 bitmap.
+pub fn rasterize_page_svg(page_index: u32, svg: &str, scale: f32) -> Result<RenderedHwpPage, HwpImportError> {
+    rasterize_page_svg_timed(page_index, svg, scale).map(|(page, _)| page)
 }
 
 fn delete_count_in_core(core: &mut rhwp::DocumentCore, cursor: &HwpCursor, offset: usize, count: usize) -> Result<(), HwpImportError> {
@@ -561,14 +605,16 @@ impl HwpSession {
 
     fn with_coalesced_undo<T>(
         &mut self,
+        op: &'static str,
         kind: UndoCoalesceKind,
         coalesce_allowed: bool,
         saved_cursor: HwpCursor,
         f: impl FnOnce(&mut rhwp::DocumentCore) -> Result<T, HwpImportError>,
     ) -> Result<T, HwpImportError> {
+        let perf_start = hwp_perf_enabled().then(std::time::Instant::now);
         let now = std::time::Instant::now();
         if coalesce_allowed && self.can_coalesce(kind, &saved_cursor, now) {
-            return match f(&mut self.core) {
+            let res = match f(&mut self.core) {
                 Ok(value) => {
                     self.finish_mutation();
                     Ok(value)
@@ -578,17 +624,23 @@ impl HwpSession {
                     Err(err)
                 }
             };
+            if let Some(t0) = perf_start {
+                log_hwp_perf(format_args!("edit={op} total={:.2}ms coalesced=true ok={}", t0.elapsed().as_secs_f64() * 1000.0, res.is_ok()));
+            }
+            return res;
         }
-        self.with_undo_snapshot(saved_cursor, f)
+        self.with_undo_snapshot(op, saved_cursor, f)
     }
 
     fn with_undo_snapshot<T>(
         &mut self,
+        op: &'static str,
         saved_cursor: HwpCursor,
         f: impl FnOnce(&mut rhwp::DocumentCore) -> Result<T, HwpImportError>,
     ) -> Result<T, HwpImportError> {
+        let perf_start = hwp_perf_enabled().then(std::time::Instant::now);
         let snap_id = self.core.save_snapshot_native();
-        match f(&mut self.core) {
+        let res = match f(&mut self.core) {
             Ok(value) => {
                 self.record_undo_snapshot(snap_id, saved_cursor);
                 Ok(value)
@@ -597,7 +649,11 @@ impl HwpSession {
                 self.core.discard_snapshot_native(snap_id);
                 Err(err)
             }
+        };
+        if let Some(t0) = perf_start {
+            log_hwp_perf(format_args!("edit={op} total={:.2}ms coalesced=false ok={}", t0.elapsed().as_secs_f64() * 1000.0, res.is_ok()));
         }
+        res
     }
 
     fn finish_mutation(&mut self) {
@@ -607,6 +663,7 @@ impl HwpSession {
 
     /// Undo the last editing action and restore its caret position.
     pub fn undo(&mut self, cursor: &mut HwpCursor) -> bool {
+        let perf_start = hwp_perf_enabled().then(std::time::Instant::now);
         self.undo_coalesce = None;
         let Some((snap_id, saved_cursor)) = self.undo_stack.pop() else {
             return false;
@@ -621,11 +678,15 @@ impl HwpSession {
         self.redo_stack.push((redo_id, redo_cursor));
         *cursor = saved_cursor;
         self.finish_mutation();
+        if let Some(t0) = perf_start {
+            log_hwp_perf(format_args!("edit=undo total={:.2}ms coalesced=false ok=true", t0.elapsed().as_secs_f64() * 1000.0));
+        }
         true
     }
 
     /// Redo the last undone action and restore its caret position.
     pub fn redo(&mut self, cursor: &mut HwpCursor) -> bool {
+        let perf_start = hwp_perf_enabled().then(std::time::Instant::now);
         self.undo_coalesce = None;
         let Some((snap_id, saved_cursor)) = self.redo_stack.pop() else {
             return false;
@@ -640,6 +701,9 @@ impl HwpSession {
         self.undo_stack.push((undo_id, undo_cursor));
         *cursor = saved_cursor;
         self.finish_mutation();
+        if let Some(t0) = perf_start {
+            log_hwp_perf(format_args!("edit=redo total={:.2}ms coalesced=false ok=true", t0.elapsed().as_secs_f64() * 1000.0));
+        }
         true
     }
 
@@ -652,7 +716,7 @@ impl HwpSession {
         let has_whitespace = text.chars().any(char::is_whitespace);
         let short_typing = !has_newline && text.chars().count() <= 4;
         let saved = cursor.clone();
-        let raw = self.with_coalesced_undo(UndoCoalesceKind::Insert, short_typing, saved.clone(), |core| {
+        let raw = self.with_coalesced_undo("insert_text", UndoCoalesceKind::Insert, short_typing, saved.clone(), |core| {
             let res = if let Some(cell) = &saved.cell {
                 if cell.cell_path.len() > 1 {
                     let path = cell.as_tuples();
@@ -692,7 +756,7 @@ impl HwpSession {
             return Ok(());
         }
         let saved = cursor.clone();
-        self.with_undo_snapshot(saved.clone(), |core| delete_count_in_core(core, &saved, start, count))?;
+        self.with_undo_snapshot("delete_range", saved.clone(), |core| delete_count_in_core(core, &saved, start, count))?;
         cursor.char_offset = start;
         Ok(())
     }
@@ -702,7 +766,9 @@ impl HwpSession {
         if cursor.char_offset > 0 {
             let saved = cursor.clone();
             let target = cursor.char_offset - 1;
-            self.with_coalesced_undo(UndoCoalesceKind::DeleteBackward, true, saved.clone(), |core| delete_count_in_core(core, &saved, target, 1))?;
+            self.with_coalesced_undo("delete_backward", UndoCoalesceKind::DeleteBackward, true, saved.clone(), |core| {
+                delete_count_in_core(core, &saved, target, 1)
+            })?;
             cursor.char_offset = target;
             self.undo_coalesce = Some(UndoCoalesceState {
                 kind: UndoCoalesceKind::DeleteBackward,
@@ -716,7 +782,7 @@ impl HwpSession {
                 return Ok(());
             }
             let saved = cursor.clone();
-            let raw = self.with_undo_snapshot(saved.clone(), |core| {
+            let raw = self.with_undo_snapshot("delete_backward", saved.clone(), |core| {
                 let res = if cell.cell_path.len() > 1 {
                     let path = cell.as_tuples();
                     core.merge_paragraph_in_cell_by_path(saved.section_idx, cell.parent_para_idx, &path)
@@ -737,8 +803,9 @@ impl HwpSession {
             return Ok(());
         }
         let saved = cursor.clone();
-        let raw =
-            self.with_undo_snapshot(saved.clone(), |core| core.merge_paragraph_native(saved.section_idx, saved.para_idx).map_err(map_core_error))?;
+        let raw = self.with_undo_snapshot("delete_backward", saved.clone(), |core| {
+            core.merge_paragraph_native(saved.section_idx, saved.para_idx).map_err(map_core_error)
+        })?;
         cursor.para_idx = json_usize_field(&raw, "paraIdx").unwrap_or(cursor.para_idx - 1);
         cursor.char_offset = json_usize_field(&raw, "charOffset").unwrap_or(0);
         Ok(())
@@ -749,7 +816,7 @@ impl HwpSession {
         let len = self.current_para_len(cursor);
         if cursor.char_offset < len {
             let saved = cursor.clone();
-            self.with_coalesced_undo(UndoCoalesceKind::DeleteForward, true, saved.clone(), |core| {
+            self.with_coalesced_undo("delete_forward", UndoCoalesceKind::DeleteForward, true, saved.clone(), |core| {
                 delete_count_in_core(core, &saved, saved.char_offset, 1)
             })?;
             self.undo_coalesce = Some(UndoCoalesceState {
@@ -765,7 +832,7 @@ impl HwpSession {
             return Ok(());
         }
         let saved = cursor.clone();
-        self.with_undo_snapshot(saved.clone(), |core| {
+        self.with_undo_snapshot("delete_forward", saved.clone(), |core| {
             if let Some(cell) = &saved.cell {
                 if cell.cell_path.len() > 1 {
                     let mut path = cell.as_tuples();
@@ -795,7 +862,7 @@ impl HwpSession {
     pub fn split_paragraph(&mut self, cursor: &mut HwpCursor) -> Result<(), HwpImportError> {
         let saved = cursor.clone();
         if let Some(cell) = cursor.cell.clone() {
-            let raw = self.with_undo_snapshot(saved.clone(), |core| {
+            let raw = self.with_undo_snapshot("split_paragraph", saved.clone(), |core| {
                 let res = if cell.cell_path.len() > 1 {
                     let path = cell.as_tuples();
                     core.split_paragraph_in_cell_by_path(saved.section_idx, cell.parent_para_idx, &path, saved.char_offset, None)
@@ -819,7 +886,7 @@ impl HwpSession {
             cursor.char_offset = 0;
             return Ok(());
         }
-        let raw = self.with_undo_snapshot(saved.clone(), |core| {
+        let raw = self.with_undo_snapshot("split_paragraph", saved.clone(), |core| {
             core.split_paragraph_native(saved.section_idx, saved.para_idx, saved.char_offset, None).map_err(map_core_error)
         })?;
         cursor.para_idx = json_usize_field(&raw, "paraIdx").unwrap_or(cursor.para_idx + 1);
@@ -898,7 +965,7 @@ impl HwpSession {
         };
         let props_json = props.to_string();
         let saved = cursor.clone();
-        self.with_undo_snapshot(saved.clone(), |core| {
+        self.with_undo_snapshot("apply_char_format", saved.clone(), |core| {
             let res = if let Some(cell) = &saved.cell {
                 if cell.cell_path.len() > 1 {
                     let path = cell.as_tuples();
@@ -926,7 +993,7 @@ impl HwpSession {
     pub fn apply_para_format(&mut self, cursor: &HwpCursor, props: &Value) -> Result<(), HwpImportError> {
         let props_json = props.to_string();
         let saved = cursor.clone();
-        self.with_undo_snapshot(saved.clone(), |core| {
+        self.with_undo_snapshot("apply_para_format", saved.clone(), |core| {
             let res = if let Some(cell) = &saved.cell {
                 core.apply_para_format_in_cell_native(
                     saved.section_idx,

@@ -12,7 +12,8 @@ mod units;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use session::{
-    HwpCellPathStep, HwpCellTarget, HwpCharProps, HwpCursor, HwpCursorRect, HwpFormat, HwpParaProps, HwpSession, RenderedHwpPage, rasterize_page_svg,
+    HwpCellPathStep, HwpCellTarget, HwpCharProps, HwpCursor, HwpCursorRect, HwpFormat, HwpParaProps, HwpSession, RasterTimings, RenderedHwpPage,
+    hwp_perf_enabled, log_hwp_perf, rasterize_page_svg, rasterize_page_svg_timed,
 };
 
 /// Whether `path` has an `.hwp` or `.hwpx` extension (case-insensitive).
