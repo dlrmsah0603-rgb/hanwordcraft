@@ -1188,7 +1188,7 @@ fn home_sections_align_with_the_first_template_even_when_cards_wrap() {
         let mut app = new_app();
         app.run("ui.backstage", json!({"value": true, "page": "home"})).unwrap();
         let h = harness(app, egui::vec2(width, 960.0));
-        let card = h.get_by_label("Blank document").rect().min.x;
+        let card = h.get_by_label(super::TEMPLATES[0].0).rect().min.x;
         let greeting = h.query_all_by_label_contains("Good ").next().expect("time-of-day greeting").rect().min.x;
         let recent = h.get_by_role_and_label(Role::Label, "Recent").rect().min.x;
         // The link's accessible bounds start inside its panel's control padding.

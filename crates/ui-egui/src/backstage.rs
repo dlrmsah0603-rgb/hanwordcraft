@@ -393,7 +393,7 @@ fn works_without_document(page: &str) -> bool {
 /// The built-in templates in gallery order: display label and the `file.new` template id.
 #[cfg(not(target_arch = "wasm32"))]
 const TEMPLATES: [(&str, &str); 6] =
-    [("Blank document", "blank"), ("HWP", "hwp"), ("Studio handbook", "sample"), ("Letter", "letter"), ("Résumé", "resume"), ("Report", "report")];
+    [("HWP", "hwp"), ("Blank document", "blank"), ("Studio handbook", "sample"), ("Letter", "letter"), ("Résumé", "resume"), ("Report", "report")];
 
 /// The built-in templates in gallery order: display label and the `file.new` template id.
 #[cfg(target_arch = "wasm32")]
