@@ -6,14 +6,16 @@
 - [ ] **입력 중 로컬 에코(Optimistic Overlay) 보류(현재 불필요)**: `native-skia` + `patch_culling` + `set_partial` 적용 후 전 벤치마크 시나리오가 **0.19~11.20ms**(60fps 1프레임 이내)로 단축되어 생략
 
 ## 기능 확장 과제
-- [ ] **고급 편집 UI 확장**: HWP 네이티브 모드에서의 표 행/열 추가·삭제, 그림 삽입, 찾기/바꾸기, 다중 문단 드래그 선택, 우클릭 메뉴 내 표 편집 항목 추가
-- [ ] **프로그램 내 about 화면 수정**: 현재 wordcraft 기준으로 되어있는 화면을 수정
+- (현재 예정된 항목 없음)
 
 ## 알려진 제한 사항
 - **WASM 미지원 범위**: WebAssembly(`wasm32`) 빌드에는 `rhwp`, `skia-safe`, `resvg` 기반 HWP 네이티브 로더/에디터를 포함하지 않습니다 (`not(wasm32)` 조건부 컴파일 격리).
-- **`rhwp_original` 커스텀 패치 및 `prettyplease` 고정**: `hanwordcraft`가 사용하는 `rhwp_original`에는 데스크톱 SVG 고속 경로·수직 dirty-band 컬링·`SkiaLayerRenderer` `patch_culling` 및 `render_patch_pixels` 공개 변경이 포함되어 있으며, `bindgen 0.73.2`의 `syn` 충돌 회피를 위해 `Cargo.lock`에 `prettyplease 0.2.37`이 고정되어 있습니다.
+- **`rhwp_original` 커스텀 패치 및 `prettyplease` 고정**: `hanwordcraft`가 사용하는 `rhwp_original`에는 데스크톱 SVG 고속 경로·수직 dirty-band 컬링·`SkiaLayerRenderer` `patch_culling` 및 `render_patch_pixels` 공개 변경과 선택 영역 사각형 조회 API(`get_selection_rects_native`, `get_selection_rects_in_cell_by_path_native`) `pub` 공개 변경이 포함되어 있으며, `bindgen 0.73.2`의 `syn` 충돌 회피를 위해 `Cargo.lock`에 `prettyplease 0.2.37`이 고정되어 있습니다.
 
 ## 완료된 항목
+- [x] **HWP 네이티브 고급 편집 UI 확장**: 표 행/열 추가·삭제(중첩 표 지원·마지막 행/열 삭제 방지·우클릭/툴바 메뉴·`table.*` 명령 연동), 그림 삽입(PNG/JPEG/GIF/BMP 헤더 크기 파싱·가용 폭 맞춤 축소·본문/셀 문단 고정 분기·`insert.picture` 라우팅), 찾기/바꾸기(`Ctrl+F`/`Ctrl+H` 기존 다이얼로그 재사용·본문+1단 표 셀 검색 및 단일/전체 치환·미지원 옵션 거부 안내·자동 스크롤), 다중 문단/동일 셀 선택(다중 페이지 드래그·`Shift+키`·`Ctrl+A`·하이라이트·복사/잘라내기/삭제/덮어쓰기/글자 서식 일괄 적용) 구현
+- [x] **HanWordCraft 전체 리브랜딩**: About 화면(`HanWordCraft`/`HanWordCraft Nightly` 이름·설명·버전·저장소/이슈 링크·WordCraft/`rhwp` 출처 표기, 기존 Contributors/Models/Language data 탭 유지), OS 창 제목(`os_window::name_for`, 설정 호환성 위해 `APP_ID` 유지), Backstage 문구 정리 및 업스트림 ArtCraft Discord 링크 숨김, HWP 툴바 `Standard Editor` 표기 정리
+- [x] **`F`/`Shift+F` 오작동 전체화면 진입 버그 수정**: `command_board.rs` `with_word_chords`에서 프레임워크 기본 `ScreenModeCommands::Cycle`/`CycleBack`(`F`/`Shift+F`) 단축키를 제거하고 `F11`(`view.fullScreen`)만 유지 (회귀 테스트 추가)
 - [x] **페이지 내부 부분 영역(dirty region) 증분 렌더링 및 `set_partial` 업로드**: `pending_dirty_bands` 합집합 누적, `force_full_page_rev` 폴백 가드, `TextureHandle::set_partial` 부분 업로드 적용 (`HwpSkiaRasterizer::render_band_timed` 연동)
 - [x] **중간 SVG XML 직렬화·파싱 우회 (`rhwp` `native-skia` 직접 래스터화)**: `PageLayerTree` → `SkiaLayerRenderer` 직접 래스터화 및 스레드 로컬 워커 캐시 유지, `render_patch_pixels` `patch_culling`(빈 `ClipRect` 조기 종료·`Leaf` 4-HashMap 할당 전 클립 컬링) 추가 (`desktop` SVG 경로는 내장 폰트 base64 생략·`fontdb` 1회 등록·수직 컬링으로 유지)
 - [x] **`rhwp` 로컬 편집 경로(`replace_body_text_local_native`) 및 표 셀 지연 페이지네이션 연동**: 본문 짧은 삽입/삭제 `replace_body_text_local_native`, 표 셀 `insert/delete_text_in_cell_native_deferred_pagination`, `cellFlowChanged`·300ms 정지·커서 이동·저장/PDF/Undo/Redo/서식 변경 배리어 flush, `last_known_cursor_rect` 캐싱 적용

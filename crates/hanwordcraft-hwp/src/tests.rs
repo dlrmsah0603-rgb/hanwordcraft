@@ -566,6 +566,179 @@ fn table_cell_deferred_pagination_flushes_cleanly_and_roundtrips() {
     assert!(reopened.page_count() >= 1);
 }
 
+/// Minimal valid 2x2 PNG image (or custom dimensions header for scaling tests).
+fn make_test_png(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = Vec::from([
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, // signature
+        0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', // IHDR len + type
+    ]);
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes.extend_from_slice(&[8, 2, 0, 0, 0]); // bit depth, color type RGB, comp, filter, interlace
+    bytes.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder (not validated by header parser or rhwp embed)
+    bytes.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]);
+    bytes
+}
+
+#[test]
+fn multi_paragraph_selection_copy_format_delete_and_undo() {
+    let bytes = fixture("blank2010.hwp");
+    let mut session = HwpSession::open(&bytes, None, Some(HwpFormat::Hwp)).unwrap();
+    let mut cursor = HwpCursor::default();
+    session.insert_text(&mut cursor, "First line").unwrap();
+    session.split_paragraph(&mut cursor).unwrap();
+    session.insert_text(&mut cursor, "Second line").unwrap();
+    session.split_paragraph(&mut cursor).unwrap();
+    session.insert_text(&mut cursor, "Third line").unwrap();
+
+    let (all_start, all_end) = session.select_all_range(&cursor).expect("non-empty body selects all");
+    assert_eq!(all_start.para_idx, 0);
+    assert_eq!(all_end.para_idx, 2);
+    assert_eq!(session.get_text_in_selection(&all_start, &all_end).as_deref(), Some("First line\nSecond line\nThird line"));
+
+    let rects = session.selection_rects(&all_start, &all_end);
+    assert!(rects.len() >= 3, "multi-paragraph selection should produce rects for each line, got {}", rects.len());
+
+    // Partial cross-paragraph selection: "line\nSecond line\nThi"
+    let s = HwpCursor { section_idx: 0, para_idx: 0, char_offset: 6, cell: None };
+    let e = HwpCursor { section_idx: 0, para_idx: 2, char_offset: 3, cell: None };
+    assert_eq!(session.get_text_in_selection(&s, &e).as_deref(), Some("line\nSecond line\nThi"));
+
+    // Format across multiple paragraphs in one undo step.
+    session.apply_char_format_selection(&s, &e, &serde_json::json!({"bold": true})).unwrap();
+    assert!(session.char_props_at(&HwpCursor { section_idx: 0, para_idx: 1, char_offset: 0, cell: None }).bold);
+    assert!(session.undo(&mut cursor));
+    assert!(!session.char_props_at(&HwpCursor { section_idx: 0, para_idx: 1, char_offset: 0, cell: None }).bold);
+
+    // Delete across multiple paragraphs in one undo step.
+    session.delete_selection(&mut cursor, &s, &e).unwrap();
+    assert_eq!(session.get_text_in_current_para(&cursor, 0, 64).as_deref(), Some("First rd line"));
+    assert!(session.undo(&mut cursor));
+    let (all_start2, all_end2) = session.select_all_range(&cursor).unwrap();
+    assert_eq!(session.get_text_in_selection(&all_start2, &all_end2).as_deref(), Some("First line\nSecond line\nThird line"));
+}
+
+#[test]
+fn same_cell_multi_paragraph_selection_and_delete() {
+    let bytes = fixture("111exam_social.hwp");
+    let mut session = HwpSession::open(&bytes, None, Some(HwpFormat::Hwp)).unwrap();
+    let (_, mut cursor) = find_first_table_cell(&session).expect("fixture should have a table cell");
+    // Insert a fresh 2-paragraph span inside the cell (avoiding pre-existing fields/objects).
+    session.move_end(&mut cursor);
+    let start_pos = cursor.clone();
+    session.insert_text(&mut cursor, "Alpha").unwrap();
+    session.split_paragraph(&mut cursor).unwrap();
+    session.insert_text(&mut cursor, "Beta").unwrap();
+    let end_pos = cursor.clone();
+
+    assert!(start_pos.same_container(&end_pos));
+    let text = session.get_text_in_selection(&start_pos, &end_pos).unwrap_or_default();
+    assert_eq!(text, "Alpha\nBeta");
+
+    // Partial selection inside the newly inserted two paragraphs.
+    let mut del_s = start_pos.clone();
+    del_s.char_offset += 2; // "pha\nBe"
+    let mut del_e = end_pos.clone();
+    del_e.char_offset = 2;
+    assert_eq!(session.get_text_in_selection(&del_s, &del_e).as_deref(), Some("pha\nBe"));
+
+    session.delete_selection(&mut cursor, &del_s, &del_e).unwrap();
+    let after = session.get_text_in_current_para(&cursor, start_pos.char_offset, start_pos.char_offset + 16).unwrap_or_default();
+    assert_eq!(after, "Alta");
+    assert!(session.undo(&mut cursor));
+    assert_eq!(session.get_text_in_selection(&start_pos, &end_pos).as_deref(), Some("Alpha\nBeta"));
+}
+
+#[test]
+fn table_row_and_column_insert_delete_and_undo() {
+    let bytes = fixture("111exam_social.hwp");
+    let mut session = HwpSession::open(&bytes, None, Some(HwpFormat::Hwp)).unwrap();
+    let (_, mut cursor) = find_first_table_cell(&session).expect("fixture should have a table cell");
+    let initial = session.table_cell_info(&cursor).expect("cursor inside table cell");
+
+    session.insert_table_row(&mut cursor, true).unwrap();
+    let after_row_ins = session.table_cell_info(&cursor).unwrap();
+    assert_eq!(after_row_ins.row_count, initial.row_count + 1);
+
+    session.insert_table_column(&mut cursor, true).unwrap();
+    let after_col_ins = session.table_cell_info(&cursor).unwrap();
+    assert_eq!(after_col_ins.col_count, initial.col_count + 1);
+
+    session.delete_table_column(&mut cursor).unwrap();
+    let after_col_del = session.table_cell_info(&cursor).unwrap();
+    assert_eq!(after_col_del.col_count, initial.col_count);
+
+    session.delete_table_row(&mut cursor).unwrap();
+    let after_row_del = session.table_cell_info(&cursor).unwrap();
+    assert_eq!(after_row_del.row_count, initial.row_count);
+
+    assert!(session.undo(&mut cursor));
+    assert_eq!(session.table_cell_info(&cursor).unwrap().row_count, initial.row_count + 1);
+
+    // Refuse deleting the last remaining row/column.
+    while session.table_cell_info(&cursor).is_some_and(|i| i.row_count > 1) {
+        session.delete_table_row(&mut cursor).unwrap();
+    }
+    assert!(session.delete_table_row(&mut cursor).is_err(), "last row deletion must be rejected");
+    while session.table_cell_info(&cursor).is_some_and(|i| i.col_count > 1) {
+        session.delete_table_column(&mut cursor).unwrap();
+    }
+    assert!(session.delete_table_column(&mut cursor).is_err(), "last column deletion must be rejected");
+}
+
+#[test]
+fn insert_picture_scales_oversized_image_and_supports_cell_and_undo() {
+    let bytes = fixture("blank2010.hwp");
+    let mut session = HwpSession::open(&bytes, None, Some(HwpFormat::Hwp)).unwrap();
+    let mut cursor = HwpCursor::default();
+    let big_png = make_test_png(2000, 1000);
+    assert_eq!(sniff_image_extension(&big_png), Some("png"));
+    let (w_hu, h_hu) = session.insert_picture(&mut cursor, &big_png, "png", "test").unwrap();
+    assert!(w_hu < 2000 * 75, "oversized body image should scale down to fit page width, got {w_hu}");
+    assert_eq!(w_hu / 2, h_hu, "aspect ratio 2:1 must be preserved ({w_hu}x{h_hu})");
+    assert!(session.undo(&mut cursor));
+
+    // Also test inside a table cell.
+    let cell_bytes = fixture("111exam_social.hwp");
+    let mut cell_session = HwpSession::open(&cell_bytes, None, Some(HwpFormat::Hwp)).unwrap();
+    let (_, mut cell_cursor) = find_first_table_cell(&cell_session).expect("fixture should have a table cell");
+    let (cw_hu, ch_hu) = cell_session.insert_picture(&mut cell_cursor, &big_png, "png", "cell-test").unwrap();
+    assert!(cw_hu < 2000 * 75, "oversized cell image should scale down to fit cell width, got {cw_hu}");
+    assert!((cw_hu / 2).abs_diff(ch_hu) <= 1, "cell image aspect ratio 2:1 must be preserved ({cw_hu}x{ch_hu})");
+    assert!(ch_hu > 0);
+}
+
+#[test]
+fn find_and_replace_across_body_and_table_cells() {
+    let bytes = fixture("blank2010.hwp");
+    let mut session = HwpSession::open(&bytes, None, Some(HwpFormat::Hwp)).unwrap();
+    let mut cursor = HwpCursor::default();
+    session.insert_text(&mut cursor, "Hello world hello HELLO").unwrap();
+
+    let origin = HwpCursor::default();
+    let m1 = session.find_text(&origin, "hello", true, false).unwrap().expect("case-insensitive match");
+    assert_eq!(m1.total_matches, 3);
+    assert_eq!(m1.match_index, 0);
+    assert!(!m1.wrapped);
+
+    let m_cs = session.find_text(&origin, "HELLO", true, true).unwrap().expect("case-sensitive match");
+    assert_eq!(m_cs.total_matches, 1);
+    assert_eq!(m_cs.start.char_offset, 18);
+
+    // Replace one selected match.
+    let after = session.replace_selection_match(&mut cursor, &m1.start, &m1.end, "Hi").unwrap();
+    assert_eq!(after.char_offset, 2);
+    assert_eq!(session.get_text_in_current_para(&origin, 0, 64).as_deref(), Some("Hi world hello HELLO"));
+
+    // Replace all remaining matches.
+    let count = session.replace_all_text(&mut cursor, "hello", "Hey", false).unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(session.get_text_in_current_para(&origin, 0, 64).as_deref(), Some("Hi world Hey Hey"));
+
+    assert!(session.undo(&mut cursor));
+    assert_eq!(session.get_text_in_current_para(&origin, 0, 64).as_deref(), Some("Hi world hello HELLO"));
+}
+
 #[test]
 #[ignore = "performance benchmark; run with --release -- --ignored --nocapture"]
 fn hwp_perf_benchmark_suite() {

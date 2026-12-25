@@ -326,15 +326,9 @@ fn side_menu(ui: &mut Ui, band: f32, current: &str, has_document: bool, show_dis
         });
 }
 
-/// The side menu's foot: the community link (unless the user turned it off) above About.
-fn footer_links(ui: &mut Ui, show_discord: bool, choice: &MenuChoice) {
-    if show_discord {
-        // The face paints the translated name, which is also the accessible name, so it starts with what is seen.
-        let button = menu_button("Discord community", crate::icons::id("discordPill")).id_salt("backstage-discord");
-        if clicked(&button.show(ui)) {
-            choice.discord.set(true);
-        }
-    }
+/// The side menu's foot: About (and Exit on Windows/Linux).
+/// The upstream ArtCraft Discord community button is intentionally hidden in HanWordCraft.
+fn footer_links(ui: &mut Ui, _show_discord: bool, choice: &MenuChoice) {
     if clicked(&menu_button("About", IconId::new("railAbout")).id_salt("backstage-about").show(ui)) {
         choice.about.set(true);
     }

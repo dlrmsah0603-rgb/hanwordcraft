@@ -35,12 +35,20 @@ pub(super) fn open(app: &mut WordApp, name: &str, _params: &Value, parent: Optio
 
 /// The selection's text when there is one, else the last Find what.
 fn query(app: &WordApp) -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.is_hwp_mode() {
+        return app.hwp_find_initial_query();
+    }
     let s = &app.session;
     if s.sel.is_collapsed() { s.find.query.clone() } else { s.selected_text() }
 }
 
 /// The Go To kinds; bookmark names starting with `_` are hidden ones.
 fn kinds(app: &WordApp) -> Vec<GoToKind> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.is_hwp_mode() {
+        return vec![GoToKind::typed(tl!("Page"), tl!("Type +2 or -1 to move from the page you are on."), true)];
+    }
     let bookmarks: Vec<String> = app.session.doc.bookmarks().into_iter().map(|(n, _)| n).filter(|n| !n.starts_with('_')).collect();
     vec![
         GoToKind::typed(tl!("Page"), tl!("Type +2 or -1 to move from the page you are on."), true),

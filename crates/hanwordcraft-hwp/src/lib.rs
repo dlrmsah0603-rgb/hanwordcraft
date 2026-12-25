@@ -12,9 +12,10 @@ mod units;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use session::{
-    HwpCellPathStep, HwpCellTarget, HwpCharProps, HwpCursor, HwpCursorRect, HwpDirtyBand, HwpEditHint, HwpFontDb, HwpFormat, HwpPageLayerTree,
-    HwpParaProps, HwpSession, HwpSkiaRasterizer, RasterTimings, RenderedHwpBand, RenderedHwpPage, SkiaRasterTimings, hwp_perf_enabled, log_hwp_perf,
-    rasterize_page_band_svg_timed, rasterize_page_svg, rasterize_page_svg_timed, rasterize_page_svg_with_fontdb_timed,
+    HwpCellPathStep, HwpCellTarget, HwpCharProps, HwpCursor, HwpCursorRect, HwpDirtyBand, HwpEditHint, HwpFindMatch, HwpFontDb, HwpFormat,
+    HwpPageLayerTree, HwpParaProps, HwpSelectionRect, HwpSession, HwpSkiaRasterizer, HwpTableCellInfo, RasterTimings, RenderedHwpBand,
+    RenderedHwpPage, SkiaRasterTimings, hwp_perf_enabled, log_hwp_perf, normalize_selection, rasterize_page_band_svg_timed, rasterize_page_svg,
+    rasterize_page_svg_timed, rasterize_page_svg_with_fontdb_timed, sniff_image_extension,
 };
 
 /// Whether `path` has an `.hwp` or `.hwpx` extension (case-insensitive).

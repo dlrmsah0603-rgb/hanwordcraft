@@ -125,7 +125,11 @@ impl WordApp {
         if let (Ok(_), Some(name)) = (&r, applied) {
             push_recent_font(&mut self.ui.font_picker.recent, &name);
         }
-        if matches!(id, "insert.picture" | "insert.icon") {
+        #[cfg(not(target_arch = "wasm32"))]
+        let skip_select_picture = self.is_hwp_mode();
+        #[cfg(target_arch = "wasm32")]
+        let skip_select_picture = false;
+        if !skip_select_picture && matches!(id, "insert.picture" | "insert.icon") {
             self.select_inserted_picture(&r);
         }
         // User proofing opens the persistent task pane; scripts keep structured results.

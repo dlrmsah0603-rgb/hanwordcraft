@@ -99,15 +99,17 @@ fn default_bindings(shortcut: &str) -> impl Iterator<Item = Binding> + '_ {
 /// and the View tab, as the old app did, so the canvas's defaults are dropped and the app's
 /// bindings take the keys.
 ///
-/// The steps of the find bar (Ctrl+G, F3, Ctrl+Shift+G, Shift+F3) and the blend modes
-/// (Alt+Shift+letter) come with the framework's libraries, and the app has neither: the keys are its
-/// own Find Next, Change Case, Word Count, Insert Date Field and others, and on macOS
-/// Option+Shift+letter types a character. Their defaults are dropped too (#11908).
+/// The steps of the find bar (Ctrl+G, F3, Ctrl+Shift+G, Shift+F3), the blend modes
+/// (Alt+Shift+letter), and the shell's screen-mode cycle keys (bare `F` / `Shift+F`) come with the
+/// framework's libraries, and a word processor must not turn typing `F` into full screen (including
+/// in the native HWP canvas and during simultaneous IME key presses such as `a`+`f`); WordCraft
+/// uses `F11` (`view.fullScreen`). Their defaults are dropped too (#11908).
 fn with_word_chords(catalog: AppCatalog) -> AppCatalog {
     use craft::text::ui::find::FindStep;
     use craft::ui::canvas::{MomentaryCommands, ViewCommands};
     use craft::ui::patterns::blend_keys::BlendShortcut;
     use craft::ui::runtime::commands::CommandSet as _;
+    use craft::ui::shell::ScreenModeCommands;
     [
         ViewCommands::ZoomIn.id(),
         ViewCommands::ZoomOut.id(),
@@ -119,6 +121,8 @@ fn with_word_chords(catalog: AppCatalog) -> AppCatalog {
         MomentaryCommands::RotateView.id(),
         FindStep::Next.id(),
         FindStep::Previous.id(),
+        ScreenModeCommands::Cycle.id(),
+        ScreenModeCommands::CycleBack.id(),
     ]
     .into_iter()
     .chain(BlendShortcut::ALL.map(BlendShortcut::id))
@@ -637,5 +641,44 @@ mod tests {
             app.command_states.get(&CommandRef::new("test.ephemeral")).is_none(),
             "swapping back to the default registry clears removed commands from command_states"
         );
+    }
+
+    #[test]
+    fn bare_f_and_shift_f_screen_mode_chords_are_cleared() {
+        use craft::keymap::Chord;
+        use craft::ui::runtime::commands::{CommandSet as _, bindings, holder};
+        use craft::ui::shell::{ScreenMode, ScreenModeCommands};
+        let app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        crate::test_harness::frames(&mut h, 2);
+
+        for cmd in [ScreenModeCommands::Cycle, ScreenModeCommands::CycleBack] {
+            let bound = bindings(&h.ctx, &CommandRef::new(cmd.id()));
+            assert!(bound.is_empty(), "{} must not keep default bare F/Shift+F shortcut, got {bound:?}", cmd.id());
+        }
+        assert_eq!(holder(&h.ctx, &Chord::parse("F").unwrap()), None, "bare F must not trigger a command");
+        assert_eq!(holder(&h.ctx, &Chord::parse("Shift+F").unwrap()), None, "Shift+F must not trigger a command");
+        assert_eq!(
+            holder(&h.ctx, &Chord::parse("F11").unwrap()),
+            Some(CommandRef::new("view.fullScreen")),
+            "F11 must remain bound to view.fullScreen"
+        );
+
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::F,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        crate::test_harness::frames(&mut h, 2);
+        assert_eq!(h.state().screen_mode(), ScreenMode::Standard, "pressing bare F must not enter full screen");
     }
 }

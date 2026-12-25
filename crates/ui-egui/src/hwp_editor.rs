@@ -17,8 +17,8 @@ use craft::ui::display::Divider;
 use craft::ui::menu::{Menu, MenuItem};
 use egui::{Color32, ColorImage, Rect, Stroke, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2};
 use hanwordcraft_hwp::{
-    HwpCharProps, HwpCursor, HwpCursorRect, HwpEditHint, HwpFormat, HwpPageLayerTree, HwpParaProps, HwpSession, HwpSkiaRasterizer, RenderedHwpBand,
-    RenderedHwpPage, hwp_perf_enabled, is_hwp_path, log_hwp_perf,
+    HwpCharProps, HwpCursor, HwpCursorRect, HwpEditHint, HwpFormat, HwpPageLayerTree, HwpParaProps, HwpSelectionRect, HwpSession, HwpSkiaRasterizer,
+    HwpTableCellInfo, RenderedHwpBand, RenderedHwpPage, hwp_perf_enabled, is_hwp_path, log_hwp_perf, normalize_selection, sniff_image_extension,
 };
 use serde_json::{Value, json};
 
@@ -217,6 +217,7 @@ pub(crate) struct HwpEditorState {
     raster_worker: Option<PageRasterWorker>,
     rendered_rev: u64,
     cached_cursor_rect: Option<(u64, HwpCursor, Option<HwpCursorRect>)>,
+    cached_selection_rects: Option<(u64, HwpCursor, HwpCursor, Vec<HwpSelectionRect>)>,
     cached_char_props: Option<(u64, HwpCursor, HwpCharProps)>,
     cached_para_props: Option<(u64, HwpCursor, HwpParaProps)>,
     last_edit_time: f64,
@@ -225,6 +226,9 @@ pub(crate) struct HwpEditorState {
     ime_preedit: String,
     ime_context_generation: u64,
     last_caret_move_time: f64,
+    pending_scroll_to_caret: bool,
+    last_find_query: String,
+    last_find_case_sensitive: bool,
     canvas_focused: bool,
     needs_initial_focus: bool,
     canvas_id: Option<egui::Id>,
@@ -252,6 +256,7 @@ impl HwpEditorState {
             raster_worker: None,
             rendered_rev: rev,
             cached_cursor_rect: None,
+            cached_selection_rects: None,
             cached_char_props: None,
             cached_para_props: None,
             last_edit_time: -1.0,
@@ -260,6 +265,9 @@ impl HwpEditorState {
             ime_preedit: String::new(),
             ime_context_generation: 1,
             last_caret_move_time: 0.0,
+            pending_scroll_to_caret: false,
+            last_find_query: String::new(),
+            last_find_case_sensitive: false,
             canvas_focused: false,
             needs_initial_focus: true,
             canvas_id: None,
@@ -272,12 +280,33 @@ impl HwpEditorState {
         self.session.is_dirty()
     }
 
-    fn selected_range(&self) -> Option<(usize, usize)> {
+    fn selection_cursors(&self) -> Option<(HwpCursor, HwpCursor)> {
         let anchor = self.anchor.as_ref()?;
-        if !self.cursor.same_paragraph(anchor) || anchor.char_offset == self.cursor.char_offset {
-            return None;
+        normalize_selection(anchor, &self.cursor)
+    }
+
+    #[cfg(test)]
+    fn selected_range(&self) -> Option<(usize, usize)> {
+        let (s, e) = self.selection_cursors()?;
+        s.same_paragraph(&e).then_some((s.char_offset, e.char_offset))
+    }
+
+    fn selection_rects_cached(&mut self) -> Vec<HwpSelectionRect> {
+        let Some((s, e)) = self.selection_cursors() else {
+            self.cached_selection_rects = None;
+            return Vec::new();
+        };
+        let rev = self.session.revision();
+        if let Some((cached_rev, cs, ce, rects)) = &self.cached_selection_rects
+            && *cached_rev == rev
+            && *cs == s
+            && *ce == e
+        {
+            return rects.clone();
         }
-        Some((anchor.char_offset.min(self.cursor.char_offset), anchor.char_offset.max(self.cursor.char_offset)))
+        let rects = self.session.selection_rects(&s, &e);
+        self.cached_selection_rects = Some((rev, s, e, rects.clone()));
+        rects
     }
 
     fn clear_selection(&mut self) {
@@ -377,6 +406,7 @@ impl HwpEditorState {
         if self.rendered_rev != rev {
             let page_count = self.session.page_count();
             self.cached_cursor_rect = None;
+            self.cached_selection_rects = None;
             self.cached_char_props = None;
             self.cached_para_props = None;
             if page_count != self.last_page_count {
@@ -709,6 +739,10 @@ enum ToolbarAction {
     ExportPdf,
     Undo,
     Redo,
+    InsertPicture,
+    Find,
+    Replace,
+    TableOp(&'static str),
     FontDelta(i32),
     ToggleBold,
     ToggleItalic,
@@ -750,6 +784,46 @@ fn draw_toolbar_controls(app: &mut WordApp, doc_id: u64, ui: &mut Ui) -> Toolbar
     }
 
     ui.separator();
+    if ui.button(tl!("Picture")).on_hover_text(tl!("Insert Picture…")).clicked() {
+        action = ToolbarAction::InsertPicture;
+    }
+    if ui.button(tl!("Find")).on_hover_text(tl!("Find (Ctrl+F)")).clicked() {
+        action = ToolbarAction::Find;
+    }
+    if ui.button(tl!("Replace")).on_hover_text(tl!("Replace (Ctrl+H)")).clicked() {
+        action = ToolbarAction::Replace;
+    }
+    if let Some(info) = state.session.table_cell_info(&state.cursor) {
+        ui.menu_button(tl!("Table"), |ui| {
+            if ui.button(tl!("Insert Row Above")).clicked() {
+                action = ToolbarAction::TableOp("table.insertAbove");
+                ui.close();
+            }
+            if ui.button(tl!("Insert Row Below")).clicked() {
+                action = ToolbarAction::TableOp("table.insertBelow");
+                ui.close();
+            }
+            if ui.button(tl!("Insert Column Left")).clicked() {
+                action = ToolbarAction::TableOp("table.insertLeft");
+                ui.close();
+            }
+            if ui.button(tl!("Insert Column Right")).clicked() {
+                action = ToolbarAction::TableOp("table.insertRight");
+                ui.close();
+            }
+            ui.separator();
+            if ui.add_enabled(info.row_count > 1, egui::Button::new(tl!("Delete Row"))).clicked() {
+                action = ToolbarAction::TableOp("table.deleteRow");
+                ui.close();
+            }
+            if ui.add_enabled(info.col_count > 1, egui::Button::new(tl!("Delete Column"))).clicked() {
+                action = ToolbarAction::TableOp("table.deleteCol");
+                ui.close();
+            }
+        });
+    }
+
+    ui.separator();
     let char_props = state.char_props_cached();
     let para_props = state.para_props_cached();
     action = draw_format_controls(&char_props, &para_props, ui, action);
@@ -758,7 +832,7 @@ fn draw_toolbar_controls(app: &mut WordApp, doc_id: u64, ui: &mut Ui) -> Toolbar
     action = draw_view_controls(state, ui, action);
 
     ui.separator();
-    if ui.button(tl!("Edit in WordCraft")).clicked() {
+    if ui.button(tl!("Standard Editor")).clicked() {
         action = ToolbarAction::SwitchToWordCraft;
     }
     action
@@ -838,6 +912,19 @@ fn apply_toolbar_action(app: &mut WordApp, doc_id: u64, action: ToolbarAction, c
             let _ = app.run("edit.redo", json!({}));
             refocus_hwp_canvas(app, doc_id, ctx);
         }
+        ToolbarAction::InsertPicture => {
+            let _ = app.run("insert.picture", json!({}));
+        }
+        ToolbarAction::Find => {
+            let _ = app.run("edit.findReplace", json!({"tab": "find"}));
+        }
+        ToolbarAction::Replace => {
+            let _ = app.run("edit.findReplace", json!({"tab": "replace"}));
+        }
+        ToolbarAction::TableOp(cmd) => {
+            let _ = app.run(cmd, json!({}));
+            refocus_hwp_canvas(app, doc_id, ctx);
+        }
         ToolbarAction::SetZoom(z) => {
             if let Some(state) = app.hwp_sessions.get_mut(&doc_id) {
                 state.zoom = z;
@@ -895,7 +982,6 @@ fn apply_hwp_char_format_action(app: &mut WordApp, doc_id: u64, op: CharFormatOp
         };
         state.flush_deferred_if_needed(now);
         let props = state.char_props_cached();
-        let range = state.selected_range();
         let props_val = match op {
             CharFormatOp::FontDelta(d) => json!({"fontSize": (props.font_size_hwp + d).clamp(500, 7200)}),
             CharFormatOp::ToggleBold => json!({"bold": !props.bold}),
@@ -903,7 +989,10 @@ fn apply_hwp_char_format_action(app: &mut WordApp, doc_id: u64, op: CharFormatOp
             CharFormatOp::ToggleUnderline => json!({"underline": !props.underline}),
             CharFormatOp::ToggleStrike => json!({"strikethrough": !props.strikethrough}),
         };
-        let res = state.session.apply_char_format(&state.cursor, range, &props_val);
+        let res = match state.selection_cursors() {
+            Some((start, end)) => state.session.apply_char_format_selection(&start, &end, &props_val),
+            None => state.session.apply_char_format(&state.cursor, None, &props_val),
+        };
         if res.is_ok() {
             let hint = state.session.take_last_edit_hint();
             state.record_edit_hint(hint, now);
@@ -956,7 +1045,7 @@ fn switch_to_wordcraft_editor(app: &mut WordApp, doc_id: u64) {
             app.session.path = path;
             app.session.dirty = was_dirty;
             app.sync_document();
-            app.status(tl!("Switched to WordCraft editor"));
+            app.status(tl!("Switched to standard editor"));
         }
         Err(e) => app.status(e.to_string()),
     }
@@ -1028,7 +1117,10 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
         }
         let page_count = state.session.page_count();
         let cursor_rect = state.cursor_rect_cached();
-        let selection = state.selected_range();
+        let selection_rects = state.selection_rects_cached();
+        let mut dragged_cross_page = false;
+        let pointer_latest = ctx.input(|i| i.pointer.latest_pos());
+        let mut page_rects_for_drag: Vec<(u32, Rect)> = Vec::new();
 
         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
             let view_width = ui.available_width();
@@ -1040,14 +1132,17 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
                 let (row_rect, _) = ui.allocate_exact_size(vec2(side_pad * 2.0 + page_size_pt.x, page_size_pt.y), egui::Sense::hover());
                 let page_rect = Rect::from_min_size(pos2(row_rect.min.x + side_pad, row_rect.min.y), page_size_pt);
                 let page_response = ui.interact(page_rect, canvas_id.with(("page", page_index)), egui::Sense::click_and_drag());
+                page_rects_for_drag.push((page_index, page_rect));
 
                 if ui.is_rect_visible(page_rect.expand(page_rect.height() * 0.25)) {
                     paint_hwp_page(ui, state, page_index, page_rect, render_scale, scale_key, now);
-                    handle_page_pointer(&page_response, page_index, page_rect, state, &ctx, canvas_id, now);
+                    if handle_page_pointer(&page_response, page_index, page_rect, state, &ctx, canvas_id, now) {
+                        dragged_cross_page = true;
+                    }
                     if page_response.secondary_clicked() {
                         ctx.memory_mut(|m| m.request_focus(canvas_id));
                         let pos = page_response.interact_pointer_pos().or_else(|| ctx.input(|i| i.pointer.interact_pos()));
-                        if state.selected_range().is_none()
+                        if state.selection_cursors().is_none()
                             && let Some(p) = pos
                         {
                             state.flush_deferred_if_needed(now);
@@ -1066,17 +1161,36 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
                     }
                 }
 
+                paint_selection_highlight(ui, state, &selection_rects, page_index, page_rect);
+
                 if let Some(cr) = cursor_rect
                     && cr.page_index == page_index
                 {
                     active_page_rect = Some(page_rect);
-                    paint_selection_highlight(ui, state, selection, page_index, page_rect, cr);
                     let caret_rect = paint_caret_and_preedit(ui, state, page_rect, cr, now, &ctx);
-                    let _ = caret_rect;
+                    if state.pending_scroll_to_caret {
+                        ui.scroll_to_rect(caret_rect.expand(40.0), Some(egui::Align::Center));
+                        state.pending_scroll_to_caret = false;
+                    }
                 }
                 ui.add_space(PAGE_GAP_Y);
             }
         });
+
+        if dragged_cross_page
+            && let Some(pos) = pointer_latest
+            && let Some((hit_page, hit_rect)) = page_rects_for_drag.iter().copied().find(|(_, r)| r.contains(pos))
+        {
+            let lx = (pos.x - hit_rect.min.x) / state.zoom;
+            let ly = (pos.y - hit_rect.min.y) / state.zoom;
+            if let Some((hit, _)) = state.session.hit_test(hit_page, lx, ly)
+                && state.anchor.as_ref().is_none_or(|a| a.same_container(&hit))
+            {
+                state.cursor = hit;
+                state.current_page = hit_page;
+                state.note_caret_moved(now);
+            }
+        }
 
         let focused = can_focus && ui.memory(|m| m.focused() == Some(canvas_id));
         if focused && !state.canvas_focused {
@@ -1108,7 +1222,7 @@ fn context_menu_row(ui: &mut Ui, label: &str, cmd_id: &'static str, enabled: boo
 
 fn show_hwp_context_menu(app: &mut WordApp, doc_id: u64, ui: &mut Ui, opener: &egui::Response, open_at: Option<egui::Pos2>) {
     let blocked = app.modal_open() || app.ui.backstage;
-    let (mut open, at, can_undo, can_redo, has_selection) = {
+    let (mut open, at, can_undo, can_redo, has_selection, table_info): (bool, egui::Pos2, bool, bool, bool, Option<HwpTableCellInfo>) = {
         let Some(state) = app.hwp_sessions.get_mut(&doc_id) else {
             return;
         };
@@ -1122,7 +1236,8 @@ fn show_hwp_context_menu(app: &mut WordApp, doc_id: u64, ui: &mut Ui, opener: &e
             return;
         }
         let at = state.context_menu_at.unwrap_or_else(|| opener.rect.left_top());
-        (state.context_menu_open, at, state.session.can_undo(), state.session.can_redo(), state.selected_range().is_some())
+        let info = state.session.table_cell_info(&state.cursor);
+        (state.context_menu_open, at, state.session.can_undo(), state.session.can_redo(), state.selection_cursors().is_some(), info)
     };
 
     let mut picked: Option<&'static str> = None;
@@ -1134,6 +1249,17 @@ fn show_hwp_context_menu(app: &mut WordApp, doc_id: u64, ui: &mut Ui, opener: &e
         context_menu_row(ui, "Cut", "edit.cut", has_selection, &mut picked);
         context_menu_row(ui, "Copy", "edit.copy", has_selection, &mut picked);
         context_menu_row(ui, "Paste", "edit.paste", true, &mut picked);
+        let _ = Divider::horizontal().show(ui);
+        context_menu_row(ui, "Insert Picture…", "insert.picture", true, &mut picked);
+        if let Some(info) = table_info {
+            let _ = Divider::horizontal().show(ui);
+            context_menu_row(ui, "Insert Row Above", "table.insertAbove", true, &mut picked);
+            context_menu_row(ui, "Insert Row Below", "table.insertBelow", true, &mut picked);
+            context_menu_row(ui, "Insert Column Left", "table.insertLeft", true, &mut picked);
+            context_menu_row(ui, "Insert Column Right", "table.insertRight", true, &mut picked);
+            context_menu_row(ui, "Delete Row", "table.deleteRow", info.row_count > 1, &mut picked);
+            context_menu_row(ui, "Delete Column", "table.deleteCol", info.col_count > 1, &mut picked);
+        }
         let _ = Divider::horizontal().show(ui);
         context_menu_row(ui, "Bold", "format.bold", true, &mut picked);
         context_menu_row(ui, "Italic", "format.italic", true, &mut picked);
@@ -1159,7 +1285,9 @@ fn show_hwp_context_menu(app: &mut WordApp, doc_id: u64, ui: &mut Ui, opener: &e
             state.context_menu_at = None;
         }
         let _ = app.run(cmd, json!({}));
-        refocus_hwp_canvas(app, doc_id, ui.ctx());
+        if cmd != "insert.picture" {
+            refocus_hwp_canvas(app, doc_id, ui.ctx());
+        }
         ui.ctx().request_repaint();
     }
 }
@@ -1192,7 +1320,7 @@ fn handle_page_pointer(
     ctx: &egui::Context,
     canvas_id: egui::Id,
     now: f64,
-) {
+) -> bool {
     if response.hovered() {
         ctx.set_cursor_icon(egui::CursorIcon::Text);
     }
@@ -1213,48 +1341,43 @@ fn handle_page_pointer(
                 state.note_caret_moved(now);
             }
         }
-    } else if response.dragged()
-        && let Some(pos) = response.interact_pointer_pos()
-    {
+        return false;
+    }
+    if response.dragged() {
         ctx.memory_mut(|m| m.request_focus(canvas_id));
-        let lx = (pos.x - page_rect.min.x) / state.zoom;
-        let ly = (pos.y - page_rect.min.y) / state.zoom;
-        if let Some((hit, _)) = state.session.hit_test(page_index, lx, ly) {
-            state.cursor = hit;
-            state.current_page = page_index;
-            state.note_caret_moved(now);
+        if let Some(pos) = response.interact_pointer_pos() {
+            if page_rect.contains(pos) {
+                let lx = (pos.x - page_rect.min.x) / state.zoom;
+                let ly = (pos.y - page_rect.min.y) / state.zoom;
+                if let Some((hit, _)) = state.session.hit_test(page_index, lx, ly)
+                    && state.anchor.as_ref().is_none_or(|a| a.same_container(&hit))
+                {
+                    state.cursor = hit;
+                    state.current_page = page_index;
+                    state.note_caret_moved(now);
+                }
+                return false;
+            }
+            return true;
         }
     }
+    false
 }
 
-fn paint_selection_highlight(
-    ui: &Ui,
-    state: &HwpEditorState,
-    selection: Option<(usize, usize)>,
-    page_index: u32,
-    page_rect: Rect,
-    cursor_rect: HwpCursorRect,
-) {
-    let Some((start, end)) = selection else {
-        return;
-    };
-    let mut start_cursor = state.cursor.clone();
-    start_cursor.char_offset = start;
-    let mut end_cursor = state.cursor.clone();
-    end_cursor.char_offset = end;
-    let (Some(sr), Some(er)) = (state.session.cursor_rect(&start_cursor), state.session.cursor_rect(&end_cursor)) else {
-        return;
-    };
-    if sr.page_index != page_index || er.page_index != page_index {
+fn paint_selection_highlight(ui: &Ui, state: &HwpEditorState, rects: &[HwpSelectionRect], page_index: u32, page_rect: Rect) {
+    if rects.is_empty() {
         return;
     }
     let fill = ui.visuals().selection.bg_fill.gamma_multiply(0.45);
-    if (sr.y - er.y).abs() < cursor_rect.height.max(12.0) * 0.6 {
-        let min_x = page_rect.min.x + sr.x.min(er.x) * state.zoom;
-        let max_x = page_rect.min.x + sr.x.max(er.x) * state.zoom;
-        let top = page_rect.min.y + sr.y.min(er.y) * state.zoom;
-        let h = sr.height.max(er.height) * state.zoom;
-        ui.painter().rect_filled(Rect::from_min_size(pos2(min_x, top), vec2((max_x - min_x).max(4.0), h)), 1.0, fill);
+    for r in rects {
+        if r.page_index != page_index {
+            continue;
+        }
+        let rect = Rect::from_min_size(
+            pos2(page_rect.min.x + r.x * state.zoom, page_rect.min.y + r.y * state.zoom),
+            vec2(r.width * state.zoom, r.height * state.zoom),
+        );
+        ui.painter().rect_filled(rect, 1.0, fill);
     }
 }
 
@@ -1344,10 +1467,10 @@ fn handle_canvas_events(app: &mut WordApp, doc_id: u64, ctx: &egui::Context) {
 }
 
 fn delete_selection_if_any(state: &mut HwpEditorState, now: f64) -> Result<bool, String> {
-    let Some((start, end)) = state.selected_range() else {
+    let Some((start, end)) = state.selection_cursors() else {
         return Ok(false);
     };
-    state.session.delete_range_in_current_para(&mut state.cursor, start, end).map_err(|e| e.to_string())?;
+    state.session.delete_selection(&mut state.cursor, &start, &end).map_err(|e| e.to_string())?;
     let hint = state.session.take_last_edit_hint();
     state.record_edit_hint(hint, now);
     state.clear_selection();
@@ -1439,6 +1562,7 @@ fn move_cursor_key(state: &mut HwpEditorState, key: egui::Key, shift: bool, now:
     } else {
         state.clear_selection();
     }
+    let prev_cursor = state.cursor.clone();
     match key {
         egui::Key::ArrowLeft => state.session.move_left(&mut state.cursor),
         egui::Key::ArrowRight => state.session.move_right(&mut state.cursor),
@@ -1448,6 +1572,13 @@ fn move_cursor_key(state: &mut HwpEditorState, key: egui::Key, shift: bool, now:
         egui::Key::End => state.session.move_end(&mut state.cursor),
         _ => {}
     }
+    if shift
+        && let Some(anchor) = &state.anchor
+        && !anchor.same_container(&state.cursor)
+    {
+        state.cursor = prev_cursor;
+    }
+    state.pending_scroll_to_caret = true;
     state.note_caret_moved(now);
 }
 
@@ -1526,13 +1657,40 @@ impl WordApp {
         match id {
             "edit.undo" => Some((state.session.can_undo(), None)),
             "edit.redo" => Some((state.session.can_redo(), None)),
-            "edit.cut" | "edit.copy" => Some((state.selected_range().is_some(), None)),
-            "file.save" | "file.saveAs" | "file.exportPdf" | "edit.paste" | "edit.pasteText" | "format.bold" | "format.italic"
-            | "format.underline" | "format.strike" | "para.alignLeft" | "para.alignCenter" | "para.alignRight" | "para.alignJustify" => {
-                Some((true, None))
+            "edit.cut" | "edit.copy" => Some((state.selection_cursors().is_some(), None)),
+            "table.insertAbove" | "table.insertBelow" | "table.insertLeft" | "table.insertRight" => {
+                Some((state.session.table_cell_info(&state.cursor).is_some(), None))
             }
+            "table.deleteRow" => {
+                let info = state.session.table_cell_info(&state.cursor);
+                Some((info.is_some_and(|i| i.row_count > 1), info.is_some_and(|i| i.row_count <= 1).then_some("Cannot delete the last row")))
+            }
+            "table.deleteCol" => {
+                let info = state.session.table_cell_info(&state.cursor);
+                Some((info.is_some_and(|i| i.col_count > 1), info.is_some_and(|i| i.col_count <= 1).then_some("Cannot delete the last column")))
+            }
+            "file.save" | "file.saveAs" | "file.exportPdf" | "edit.paste" | "edit.pasteText" | "select.all" | "insert.picture" | "edit.find"
+            | "edit.findReplace" | "edit.findNext" | "edit.findPrevious" | "edit.replace" | "edit.replaceAll" | "edit.advancedFind" | "edit.goto"
+            | "format.bold" | "format.italic" | "format.underline" | "format.strike" | "para.alignLeft" | "para.alignCenter" | "para.alignRight"
+            | "para.alignJustify" => Some((true, None)),
             _ => None,
         }
+    }
+
+    /// Initial query string for the Find & Replace dialog when in native HWP mode.
+    pub(crate) fn hwp_find_initial_query(&self) -> String {
+        let doc_id = self.session.document_id();
+        let Some(state) = self.hwp_sessions.get(&doc_id) else {
+            return String::new();
+        };
+        if let Some((s, e)) = state.selection_cursors()
+            && s.same_paragraph(&e)
+            && let Some(sel) = state.session.get_text_in_selection(&s, &e)
+            && !sel.is_empty()
+        {
+            return sel;
+        }
+        state.last_find_query.clone()
     }
 
     /// Intercept commands in native HWP mode before they reach the WordCraft `Session`.
@@ -1549,6 +1707,22 @@ impl WordApp {
             "edit.cut" => self.hwp_cut_command(doc_id),
             "edit.copy" => self.hwp_copy_command(doc_id),
             "edit.paste" | "edit.pasteText" => self.hwp_paste_command(doc_id, params),
+            "select.all" => self.hwp_select_all_command(doc_id),
+            "insert.picture" => self.hwp_insert_picture_command(doc_id, params),
+            "table.insertAbove" => self.hwp_table_command(doc_id, HwpTableOp::InsertRow(false)),
+            "table.insertBelow" => self.hwp_table_command(doc_id, HwpTableOp::InsertRow(true)),
+            "table.insertLeft" => self.hwp_table_command(doc_id, HwpTableOp::InsertCol(false)),
+            "table.insertRight" => self.hwp_table_command(doc_id, HwpTableOp::InsertCol(true)),
+            "table.deleteRow" => self.hwp_table_command(doc_id, HwpTableOp::DeleteRow),
+            "table.deleteCol" => self.hwp_table_command(doc_id, HwpTableOp::DeleteCol),
+            "edit.find" => self.hwp_find_command(doc_id, params),
+            "edit.findReplace" => self.hwp_open_find_dialog(params),
+            "edit.findNext" => self.hwp_find_step_command(doc_id, params, true),
+            "edit.findPrevious" => self.hwp_find_step_command(doc_id, params, false),
+            "edit.replace" => self.hwp_replace_command(doc_id, params),
+            "edit.replaceAll" => self.hwp_replace_all_command(doc_id, params),
+            "edit.advancedFind" => self.hwp_advanced_find_command(params),
+            "edit.goto" => self.hwp_goto_command(doc_id, params),
             "format.bold" => self.hwp_shortcut_char_format(doc_id, CharFormatOp::ToggleBold),
             "format.italic" => self.hwp_shortcut_char_format(doc_id, CharFormatOp::ToggleItalic),
             "format.underline" => self.hwp_shortcut_char_format(doc_id, CharFormatOp::ToggleUnderline),
@@ -1592,7 +1766,7 @@ impl WordApp {
         let text = self
             .hwp_sessions
             .get(&doc_id)
-            .and_then(|state| state.selected_range().and_then(|(s, e)| state.session.get_text_in_current_para(&state.cursor, s, e)))
+            .and_then(|state| state.selection_cursors().and_then(|(s, e)| state.session.get_text_in_selection(&s, &e)))
             .unwrap_or_default();
         let val = json!({"text": text});
         if !text.is_empty()
@@ -1608,10 +1782,10 @@ impl WordApp {
         let Some(state) = self.hwp_sessions.get_mut(&doc_id) else {
             return Ok(json!({"text": ""}));
         };
-        let Some((s, e)) = state.selected_range() else {
+        let Some((s, e)) = state.selection_cursors() else {
             return Ok(json!({"text": ""}));
         };
-        let text = state.session.get_text_in_current_para(&state.cursor, s, e).unwrap_or_default();
+        let text = state.session.get_text_in_selection(&s, &e).unwrap_or_default();
         state.session.break_undo_group();
         let _ = delete_selection_if_any(state, now)?;
         self.session.dirty = state.session.is_dirty();
@@ -1623,6 +1797,250 @@ impl WordApp {
             ctx.request_repaint();
         }
         Ok(val)
+    }
+
+    fn hwp_select_all_command(&mut self, doc_id: u64) -> Result<Value, String> {
+        let Some(state) = self.hwp_sessions.get_mut(&doc_id) else {
+            return Ok(json!({"selected": false}));
+        };
+        let Some((start, end)) = state.session.select_all_range(&state.cursor) else {
+            state.clear_selection();
+            return Ok(json!({"selected": false}));
+        };
+        state.anchor = Some(start);
+        state.cursor = end;
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
+        }
+        Ok(json!({"selected": true}))
+    }
+
+    fn hwp_table_command(&mut self, doc_id: u64, op: HwpTableOp) -> Result<Value, String> {
+        let now = self.ctx.as_ref().map_or(0.0, |c| c.input(|i| i.time));
+        let Some(state) = self.hwp_sessions.get_mut(&doc_id) else {
+            return Err("No active HWP document".into());
+        };
+        state.flush_deferred_if_needed(now);
+        let res = match op {
+            HwpTableOp::InsertRow(below) => state.session.insert_table_row(&mut state.cursor, below),
+            HwpTableOp::InsertCol(right) => state.session.insert_table_column(&mut state.cursor, right),
+            HwpTableOp::DeleteRow => state.session.delete_table_row(&mut state.cursor),
+            HwpTableOp::DeleteCol => state.session.delete_table_column(&mut state.cursor),
+        };
+        res.map_err(|e| e.to_string())?;
+        let hint = state.session.take_last_edit_hint();
+        state.record_edit_hint(hint, now);
+        state.clear_selection();
+        state.note_caret_moved(now);
+        self.session.dirty = state.session.is_dirty();
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
+        }
+        Ok(json!({"ok": true}))
+    }
+
+    fn hwp_insert_picture_command(&mut self, doc_id: u64, params: &Value) -> Result<Value, String> {
+        let path_param = params.get("path").and_then(Value::as_str);
+        let data_param = params.get("data").and_then(Value::as_str);
+        if path_param.is_none() && data_param.is_none() {
+            self.pick_picture();
+            return Ok(json!({"pending": "picture"}));
+        }
+        let (bytes, ext, desc) = if let Some(path_str) = path_param {
+            let path = Path::new(path_str);
+            let bytes = std::fs::read(path).map_err(|e| format!("Failed to read image: {e}"))?;
+            let ext = path
+                .extension()
+                .and_then(std::ffi::OsStr::to_str)
+                .map(str::to_ascii_lowercase)
+                .or_else(|| sniff_image_extension(&bytes).map(str::to_string))
+                .unwrap_or_default();
+            let desc = path.file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_string();
+            (bytes, ext, desc)
+        } else {
+            let b64 = data_param.unwrap_or("");
+            let bytes = wordcraft_engine::cmd::insert::base64_decode(b64).ok_or_else(|| "Invalid base64 image data".to_string())?;
+            let ext = sniff_image_extension(&bytes).unwrap_or("").to_string();
+            (bytes, ext, String::new())
+        };
+        let now = self.ctx.as_ref().map_or(0.0, |c| c.input(|i| i.time));
+        let Some(state) = self.hwp_sessions.get_mut(&doc_id) else {
+            return Err("No active HWP document".into());
+        };
+        let _ = delete_selection_if_any(state, now)?;
+        let (w_hu, h_hu) = state.session.insert_picture(&mut state.cursor, &bytes, &ext, &desc).map_err(|e| e.to_string())?;
+        let hint = state.session.take_last_edit_hint();
+        state.record_edit_hint(hint, now);
+        state.note_caret_moved(now);
+        self.session.dirty = state.session.is_dirty();
+        if let Some(ctx) = self.ctx.clone() {
+            refocus_hwp_canvas(self, doc_id, &ctx);
+            ctx.request_repaint();
+        }
+        Ok(json!({"inserted": true, "widthHu": w_hu, "heightHu": h_hu}))
+    }
+
+    fn hwp_open_find_dialog(&mut self, params: &Value) -> Result<Value, String> {
+        let tab = match params.get("tab").and_then(Value::as_str).unwrap_or("replace") {
+            t @ ("find" | "replace" | "goto") => t,
+            other => return Err(format!("`tab` is find, replace or goto, not `{other}`")),
+        };
+        let _ = crate::dialogs::open(self, tab, &json!({}));
+        Ok(json!({"open": tab}))
+    }
+
+    fn hwp_find_command(&mut self, doc_id: u64, params: &Value) -> Result<Value, String> {
+        if params.get("text").and_then(Value::as_str).is_none_or(str::is_empty) {
+            return self.hwp_open_find_dialog(&json!({"tab": "find"}));
+        }
+        self.hwp_find_step_command(doc_id, params, true)
+    }
+
+    fn hwp_find_step_command(&mut self, doc_id: u64, params: &Value, forward: bool) -> Result<Value, String> {
+        check_hwp_find_options(params)?;
+        let now = self.ctx.as_ref().map_or(0.0, |c| c.input(|i| i.time));
+        let Some(state) = self.hwp_sessions.get_mut(&doc_id) else {
+            return Err("No active HWP document".into());
+        };
+        let query =
+            params.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| state.last_find_query.clone());
+        if query.is_empty() {
+            return Err(tl!("Type text to find.").to_string());
+        }
+        let case_sensitive = params.get("matchCase").and_then(Value::as_bool).unwrap_or(state.last_find_case_sensitive);
+        state.last_find_query = query.clone();
+        state.last_find_case_sensitive = case_sensitive;
+
+        let from = match (forward, state.selection_cursors()) {
+            (true, Some((_, sel_end))) => sel_end,
+            (false, Some((sel_start, _))) => sel_start,
+            _ => state.cursor.clone(),
+        };
+        state.flush_deferred_if_needed(now);
+        let Some(hit) = state.session.find_text(&from, &query, forward, case_sensitive).map_err(|e| e.to_string())? else {
+            return Err(tl!("No matches found.").to_string());
+        };
+        state.anchor = Some(hit.start);
+        state.cursor = hit.end;
+        state.pending_scroll_to_caret = true;
+        state.note_caret_moved(now);
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
+        }
+        Ok(json!({"index": hit.match_index, "count": hit.total_matches, "wrapped": hit.wrapped}))
+    }
+
+    fn hwp_replace_command(&mut self, doc_id: u64, params: &Value) -> Result<Value, String> {
+        check_hwp_find_options(params)?;
+        let now = self.ctx.as_ref().map_or(0.0, |c| c.input(|i| i.time));
+        let query = params.get("text").and_then(Value::as_str).unwrap_or("");
+        if query.is_empty() {
+            return Err(tl!("Type text to find.").to_string());
+        }
+        let replacement = params.get("with").and_then(Value::as_str).unwrap_or("");
+        let case_sensitive = params.get("matchCase").and_then(Value::as_bool).unwrap_or(false);
+        let Some(state) = self.hwp_sessions.get_mut(&doc_id) else {
+            return Err("No active HWP document".into());
+        };
+        state.last_find_query = query.to_string();
+        state.last_find_case_sensitive = case_sensitive;
+
+        let mut replaced = 0usize;
+        let next_from = if let Some((s, e)) = state.selection_cursors()
+            && s.same_paragraph(&e)
+            && let Some(sel_text) = state.session.get_text_in_selection(&s, &e)
+            && text_matches_query(&sel_text, query, case_sensitive)
+        {
+            let after = state.session.replace_selection_match(&mut state.cursor, &s, &e, replacement).map_err(|err| err.to_string())?;
+            let hint = state.session.take_last_edit_hint();
+            state.record_edit_hint(hint, now);
+            state.clear_selection();
+            replaced = 1;
+            self.session.dirty = state.session.is_dirty();
+            after
+        } else {
+            state.cursor.clone()
+        };
+
+        let next_match = state.session.find_text(&next_from, query, true, case_sensitive).map_err(|err| err.to_string())?;
+        let (remaining, selected) = if let Some(hit) = next_match {
+            let sel = json!({"start": hit.start.char_offset, "end": hit.end.char_offset});
+            state.anchor = Some(hit.start);
+            state.cursor = hit.end;
+            state.pending_scroll_to_caret = true;
+            state.note_caret_moved(now);
+            (hit.total_matches, sel)
+        } else {
+            (0, Value::Null)
+        };
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
+        }
+        Ok(json!({"replaced": replaced, "remaining": remaining, "selected": selected}))
+    }
+
+    fn hwp_replace_all_command(&mut self, doc_id: u64, params: &Value) -> Result<Value, String> {
+        check_hwp_find_options(params)?;
+        let now = self.ctx.as_ref().map_or(0.0, |c| c.input(|i| i.time));
+        let query = params.get("text").and_then(Value::as_str).unwrap_or("");
+        if query.is_empty() {
+            return Err(tl!("Type text to find.").to_string());
+        }
+        let replacement = params.get("with").and_then(Value::as_str).unwrap_or("");
+        let case_sensitive = params.get("matchCase").and_then(Value::as_bool).unwrap_or(false);
+        let Some(state) = self.hwp_sessions.get_mut(&doc_id) else {
+            return Err("No active HWP document".into());
+        };
+        state.last_find_query = query.to_string();
+        state.last_find_case_sensitive = case_sensitive;
+        let count = state.session.replace_all_text(&mut state.cursor, query, replacement, case_sensitive).map_err(|err| err.to_string())?;
+        let hint = state.session.take_last_edit_hint();
+        state.record_edit_hint(hint, now);
+        state.clear_selection();
+        if count > 0 {
+            self.session.dirty = state.session.is_dirty();
+        }
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
+        }
+        Ok(json!({"replaced": count}))
+    }
+
+    fn hwp_advanced_find_command(&mut self, params: &Value) -> Result<Value, String> {
+        if params.get("highlight").and_then(Value::as_bool) == Some(true) {
+            return Err(tl!("Highlight All is not supported in HWP native mode.").to_string());
+        }
+        Ok(json!({"count": 0}))
+    }
+
+    fn hwp_goto_command(&mut self, doc_id: u64, params: &Value) -> Result<Value, String> {
+        let page_abs = params.get("page").and_then(Value::as_i64);
+        let page_by = params.get("pageBy").and_then(Value::as_i64);
+        if page_abs.is_none() && page_by.is_none() {
+            return self.hwp_open_find_dialog(&json!({"tab": "goto"}));
+        }
+        let now = self.ctx.as_ref().map_or(0.0, |c| c.input(|i| i.time));
+        let Some(state) = self.hwp_sessions.get_mut(&doc_id) else {
+            return Err("No active HWP document".into());
+        };
+        let total = i64::from(state.session.page_count().max(1));
+        let target = if let Some(p) = page_abs {
+            (p - 1).clamp(0, total - 1) as u32
+        } else {
+            (i64::from(state.current_page) + page_by.unwrap_or(0)).clamp(0, total - 1) as u32
+        };
+        state.flush_deferred_if_needed(now);
+        state.current_page = target;
+        state.clear_selection();
+        if let Some((hit, _)) = state.session.hit_test(target, 40.0, 40.0) {
+            state.cursor = hit;
+        }
+        state.pending_scroll_to_caret = true;
+        state.note_caret_moved(now);
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
+        }
+        Ok(json!({"page": target + 1}))
     }
 
     fn hwp_paste_command(&mut self, doc_id: u64, params: &Value) -> Result<Value, String> {
@@ -1769,6 +2187,26 @@ impl WordApp {
         }
         res
     }
+}
+
+enum HwpTableOp {
+    InsertRow(bool),
+    InsertCol(bool),
+    DeleteRow,
+    DeleteCol,
+}
+
+fn check_hwp_find_options(params: &Value) -> Result<(), String> {
+    for key in ["wholeWord", "regex", "wildcards", "matchPrefix", "matchSuffix", "ignorePunct", "ignoreSpace"] {
+        if params.get(key).and_then(Value::as_bool) == Some(true) {
+            return Err(tl!("This find option is not supported in HWP native mode (only Match Case is supported).").to_string());
+        }
+    }
+    Ok(())
+}
+
+fn text_matches_query(text: &str, query: &str, case_sensitive: bool) -> bool {
+    if case_sensitive { text == query } else { text.to_lowercase() == query.to_lowercase() }
 }
 
 fn safe_write_path(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -2159,5 +2597,101 @@ mod tests {
         }
         crate::test_harness::frames(&mut h, 2);
         assert!(h.state().hwp_sessions.get(&doc_id).is_some_and(|s| s.context_menu_open));
+    }
+
+    #[test]
+    fn hwp_find_replace_rejects_unsupported_options_and_replaces_matches() {
+        let (mut app, doc_id) = open_hwp_app("blank2010.hwp");
+        {
+            let state = app.hwp_sessions.get_mut(&doc_id).unwrap();
+            state.session.insert_text(&mut state.cursor, "Alpha beta alpha").unwrap();
+            state.cursor = HwpCursor::default();
+        }
+        assert!(app.run("edit.findNext", json!({"text": "alpha", "regex": true})).is_err(), "regex option must be rejected");
+        assert!(app.run("edit.advancedFind", json!({"text": "alpha", "highlight": true})).is_err(), "highlight all must be rejected");
+
+        let found = app.run("edit.findNext", json!({"text": "alpha", "matchCase": false})).unwrap();
+        assert_eq!(found["count"], 2);
+        assert_eq!(found["index"], 0);
+
+        let replaced = app.run("edit.replace", json!({"text": "alpha", "with": "Gamma", "matchCase": false})).unwrap();
+        assert_eq!(replaced["replaced"], 1);
+        let all = app.run("edit.replaceAll", json!({"text": "alpha", "with": "Delta", "matchCase": false})).unwrap();
+        assert_eq!(all["replaced"], 1);
+        let text = app.hwp_sessions.get(&doc_id).unwrap().session.get_text_in_current_para(&HwpCursor::default(), 0, 64).unwrap_or_default();
+        assert_eq!(text, "Gamma beta Delta");
+    }
+
+    #[test]
+    fn hwp_select_all_and_picture_insert_commands_work() {
+        let (mut app, doc_id) = open_hwp_app("blank2010.hwp");
+        {
+            let state = app.hwp_sessions.get_mut(&doc_id).unwrap();
+            state.session.insert_text(&mut state.cursor, "Line 1").unwrap();
+            state.session.split_paragraph(&mut state.cursor).unwrap();
+            state.session.insert_text(&mut state.cursor, "Line 2").unwrap();
+        }
+        assert_eq!(app.run("select.all", json!({})).unwrap()["selected"], true);
+        let copied = app.run("edit.copy", json!({})).unwrap();
+        assert_eq!(copied["text"], "Line 1\nLine 2");
+
+        let mut png = Vec::from([0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R']);
+        png.extend_from_slice(&64u32.to_be_bytes());
+        png.extend_from_slice(&32u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]);
+        let dir = TempDir::new("pic-insert");
+        let pic_path = dir.0.join("sample.png");
+        std::fs::write(&pic_path, &png).unwrap();
+
+        let res = app.run("insert.picture", json!({"path": pic_path.to_string_lossy()})).unwrap();
+        assert_eq!(res["inserted"], true);
+        assert!(app.is_hwp_dirty());
+    }
+
+    #[test]
+    fn hwp_table_commands_gate_and_mutate_table() {
+        let (mut app, doc_id) = open_hwp_app("111exam_social.hwp");
+        // Outside a table cell, table row/col commands are disabled.
+        assert_eq!(app.hwp_command_gate("table.insertBelow"), Some((false, None)));
+
+        let cell_cursor = {
+            let state = app.hwp_sessions.get(&doc_id).unwrap();
+            let mut found = None;
+            'outer: for page in 0..state.session.page_count().min(3) {
+                for y in (80..1040).step_by(32) {
+                    for x in (60..740).step_by(40) {
+                        if let Some((cur, _)) = state.session.hit_test(page, x as f32, y as f32)
+                            && cur.cell.is_some()
+                        {
+                            found = Some(cur);
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            found.expect("111exam_social should contain a table cell")
+        };
+
+        let initial = {
+            let state = app.hwp_sessions.get_mut(&doc_id).unwrap();
+            state.cursor = cell_cursor;
+            state.session.table_cell_info(&state.cursor).expect("cursor is in table")
+        };
+        assert_eq!(app.hwp_command_gate("table.insertBelow"), Some((true, None)));
+
+        app.run("table.insertBelow", json!({})).unwrap();
+        let after_ins = {
+            let state = app.hwp_sessions.get(&doc_id).unwrap();
+            state.session.table_cell_info(&state.cursor).unwrap()
+        };
+        assert_eq!(after_ins.row_count, initial.row_count + 1);
+        assert!(app.is_hwp_dirty());
+
+        app.run("table.deleteRow", json!({})).unwrap();
+        let after_del = {
+            let state = app.hwp_sessions.get(&doc_id).unwrap();
+            state.session.table_cell_info(&state.cursor).unwrap()
+        };
+        assert_eq!(after_del.row_count, initial.row_count);
     }
 }

@@ -111,6 +111,267 @@ impl HwpCursor {
     pub fn same_paragraph(&self, other: &Self) -> bool {
         self.section_idx == other.section_idx && self.para_idx == other.para_idx && self.cell == other.cell
     }
+
+    /// Whether `other` lies in the same selectable container (body section or same table cell).
+    pub fn same_container(&self, other: &Self) -> bool {
+        if self.section_idx != other.section_idx {
+            return false;
+        }
+        match (&self.cell, &other.cell) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                if a.parent_para_idx != b.parent_para_idx || a.control_idx != b.control_idx || a.cell_idx != b.cell_idx {
+                    return false;
+                }
+                if a.cell_path.len() <= 1 && b.cell_path.len() <= 1 {
+                    return true;
+                }
+                if a.cell_path.len() != b.cell_path.len() {
+                    return false;
+                }
+                let last = a.cell_path.len() - 1;
+                a.cell_path[..last] == b.cell_path[..last]
+                    && a.cell_path[last].control_index == b.cell_path[last].control_index
+                    && a.cell_path[last].cell_index == b.cell_path[last].cell_index
+            }
+            _ => false,
+        }
+    }
+
+    fn para_in_container(&self) -> usize {
+        self.cell.as_ref().map_or(self.para_idx, HwpCellTarget::inner_para_idx)
+    }
+
+    /// Compare two cursors that share the same container by `(paragraph, char_offset)`.
+    pub fn cmp_in_container(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        if !self.same_container(other) {
+            return None;
+        }
+        Some((self.para_in_container(), self.char_offset).cmp(&(other.para_in_container(), other.char_offset)))
+    }
+}
+
+/// Normalize two cursors into an ordered non-empty selection `(start, end)` within the same container.
+pub fn normalize_selection(a: &HwpCursor, b: &HwpCursor) -> Option<(HwpCursor, HwpCursor)> {
+    match a.cmp_in_container(b)? {
+        std::cmp::Ordering::Less => Some((a.clone(), b.clone())),
+        std::cmp::Ordering::Greater => Some((b.clone(), a.clone())),
+        std::cmp::Ordering::Equal => None,
+    }
+}
+
+/// Page-local highlight rectangle for a selection span in 96-DPI CSS pixel coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HwpSelectionRect {
+    pub page_index: u32,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Structural position and dimensions of the table cell containing the caret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HwpTableCellInfo {
+    pub row_idx: u16,
+    pub col_idx: u16,
+    pub row_count: u16,
+    pub col_count: u16,
+}
+
+/// Result of a native find query inside an `HwpSession`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HwpFindMatch {
+    pub start: HwpCursor,
+    pub end: HwpCursor,
+    pub total_matches: usize,
+    pub match_index: usize,
+    pub wrapped: bool,
+}
+
+/// Sniff a supported raster image format extension (`png`, `jpg`, `gif`, `bmp`) from magic bytes.
+pub fn sniff_image_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.starts_with(b"BM") {
+        Some("bmp")
+    } else {
+        None
+    }
+}
+
+fn read_be_u16(bytes: &[u8], off: usize) -> Option<u16> {
+    let slice: [u8; 2] = bytes.get(off..off.checked_add(2)?)?.try_into().ok()?;
+    Some(u16::from_be_bytes(slice))
+}
+
+fn read_be_u32(bytes: &[u8], off: usize) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_be_bytes(slice))
+}
+
+fn read_le_u16(bytes: &[u8], off: usize) -> Option<u16> {
+    let slice: [u8; 2] = bytes.get(off..off.checked_add(2)?)?.try_into().ok()?;
+    Some(u16::from_le_bytes(slice))
+}
+
+fn read_le_u32(bytes: &[u8], off: usize) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
+    Some(u32::from_le_bytes(slice))
+}
+
+fn read_le_i32(bytes: &[u8], off: usize) -> Option<i32> {
+    let slice: [u8; 4] = bytes.get(off..off.checked_add(4)?)?.try_into().ok()?;
+    Some(i32::from_le_bytes(slice))
+}
+
+fn parse_image_dimensions(bytes: &[u8], ext: &str) -> Option<(u32, u32)> {
+    let (w, h) = match ext {
+        "png" => {
+            if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.len() < 24 {
+                return None;
+            }
+            (read_be_u32(bytes, 16)?, read_be_u32(bytes, 20)?)
+        }
+        "gif" => {
+            if !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) || bytes.len() < 10 {
+                return None;
+            }
+            (u32::from(read_le_u16(bytes, 6)?), u32::from(read_le_u16(bytes, 8)?))
+        }
+        "bmp" => {
+            if !bytes.starts_with(b"BM") || bytes.len() < 26 {
+                return None;
+            }
+            let dib_size = read_le_u32(bytes, 14)?;
+            if dib_size == 12 {
+                (u32::from(read_le_u16(bytes, 18)?), u32::from(read_le_u16(bytes, 20)?))
+            } else if dib_size >= 40 {
+                (read_le_u32(bytes, 18)?, read_le_i32(bytes, 22)?.unsigned_abs())
+            } else {
+                return None;
+            }
+        }
+        "jpg" => parse_jpeg_dimensions(bytes)?,
+        _ => return None,
+    };
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] != 0xFF {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        let marker = *bytes.get(i)?;
+        i += 1;
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD9).contains(&marker) {
+            if marker == 0xD9 || marker == 0xDA {
+                return None;
+            }
+            continue;
+        }
+        if marker == 0xDA {
+            return None;
+        }
+        let seg_len = usize::from(read_be_u16(bytes, i)?);
+        if seg_len < 2 {
+            return None;
+        }
+        let is_sof = matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF);
+        if is_sof {
+            let h = u32::from(read_be_u16(bytes, i + 3)?);
+            let w = u32::from(read_be_u16(bytes, i + 5)?);
+            return Some((w, h));
+        }
+        i = i.checked_add(seg_len)?;
+    }
+    None
+}
+
+fn cell_path_to_json(path: &[(usize, usize, usize)]) -> String {
+    let entries: Vec<String> =
+        path.iter().map(|(c, cell, p)| format!("{{\"controlIndex\":{c},\"cellIndex\":{cell},\"cellParaIndex\":{p}}}")).collect();
+    format!("[{}]", entries.join(","))
+}
+
+fn resolve_table_and_cell<'a>(
+    doc: &'a rhwp::model::document::Document,
+    section_idx: usize,
+    cell: &HwpCellTarget,
+) -> Option<(&'a rhwp::model::table::Table, usize)> {
+    let section = doc.sections.get(section_idx)?;
+    let mut para = section.paragraphs.get(cell.parent_para_idx)?;
+    if cell.cell_path.len() <= 1 {
+        let ctrl = para.controls.get(cell.control_idx)?;
+        if let rhwp::model::control::Control::Table(table) = ctrl {
+            return (cell.cell_idx < table.cells.len()).then_some((table, cell.cell_idx));
+        }
+        return None;
+    }
+    let last_idx = cell.cell_path.len() - 1;
+    for step in &cell.cell_path[..last_idx] {
+        let ctrl = para.controls.get(step.control_index)?;
+        match ctrl {
+            rhwp::model::control::Control::Table(table) => {
+                let c = table.cells.get(step.cell_index)?;
+                para = c.paragraphs.get(step.cell_para_index)?;
+            }
+            _ => return None,
+        }
+    }
+    let last = &cell.cell_path[last_idx];
+    if let rhwp::model::control::Control::Table(table) = para.controls.get(last.control_index)? {
+        return (last.cell_index < table.cells.len()).then_some((table, last.cell_index));
+    }
+    None
+}
+
+fn find_cell_index_for_pos(table: &rhwp::model::table::Table, target_row: u16, target_col: u16) -> Option<usize> {
+    let cols = usize::from(table.col_count);
+    if cols > 0 {
+        let idx = usize::from(target_row).saturating_mul(cols).saturating_add(usize::from(target_col));
+        if let Some(Some(cell_idx)) = table.cell_grid.get(idx)
+            && *cell_idx < table.cells.len()
+        {
+            return Some(*cell_idx);
+        }
+    }
+    table
+        .cells
+        .iter()
+        .position(|c| {
+            let r_end = c.row.saturating_add(c.row_span.max(1));
+            let c_end = c.col.saturating_add(c.col_span.max(1));
+            target_row >= c.row && target_row < r_end && target_col >= c.col && target_col < c_end
+        })
+        .or_else(|| (!table.cells.is_empty()).then_some(0))
+}
+
+fn search_order_key(cur: &HwpCursor) -> (usize, usize, u8, usize, usize, usize, usize) {
+    match &cur.cell {
+        None => (cur.section_idx, cur.para_idx, 0, 0, 0, 0, cur.char_offset),
+        Some(c) => (cur.section_idx, c.parent_para_idx, 1, c.control_idx, c.cell_idx, c.inner_para_idx(), cur.char_offset),
+    }
+}
+
+fn is_table_control_at(doc: &rhwp::model::document::Document, sec: usize, parent_para: usize, ctrl_idx: usize) -> bool {
+    doc.sections
+        .get(sec)
+        .and_then(|s| s.paragraphs.get(parent_para))
+        .and_then(|p| p.controls.get(ctrl_idx))
+        .is_some_and(|c| matches!(c, rhwp::model::control::Control::Table(_)))
 }
 
 /// Page-local caret geometry in 96-DPI CSS pixel coordinates.
@@ -1620,5 +1881,599 @@ impl HwpSession {
     pub fn to_wordcraft_doc(&self) -> Result<wordcraft_doc::Document, HwpImportError> {
         let bytes = self.export_bytes(None)?;
         crate::read(&bytes)
+    }
+
+    // ─── Multi-paragraph selection & operations ────────────────────────────────
+
+    fn cursor_at_para_in_group(&self, base: &HwpCursor, para_idx: usize, char_offset: usize) -> HwpCursor {
+        let mut out = base.clone();
+        self.set_cursor_para_in_group(&mut out, para_idx, char_offset);
+        out
+    }
+
+    /// Compute `(start, end)` spanning the entire current container (body section or current cell).
+    pub fn select_all_range(&self, cursor: &HwpCursor) -> Option<(HwpCursor, HwpCursor)> {
+        let group_len = self.current_para_group_len(cursor);
+        if group_len == 0 {
+            return None;
+        }
+        let start = self.cursor_at_para_in_group(cursor, 0, 0);
+        let mut end = self.cursor_at_para_in_group(cursor, group_len - 1, 0);
+        end.char_offset = self.current_para_len(&end);
+        normalize_selection(&start, &end)
+    }
+
+    /// Compute page-local highlight rectangles for a selection (single- or multi-paragraph, body or cell).
+    pub fn selection_rects(&self, a: &HwpCursor, b: &HwpCursor) -> Vec<HwpSelectionRect> {
+        let Some((start, end)) = normalize_selection(a, b) else {
+            return Vec::new();
+        };
+        let raw = match (&start.cell, &end.cell) {
+            (None, None) => {
+                self.core.get_selection_rects_native(start.section_idx, start.para_idx, start.char_offset, end.para_idx, end.char_offset, None, None)
+            }
+            (Some(sc), Some(ec)) if sc.cell_path.len() <= 1 && ec.cell_path.len() <= 1 => self.core.get_selection_rects_native(
+                start.section_idx,
+                sc.inner_para_idx(),
+                start.char_offset,
+                ec.inner_para_idx(),
+                end.char_offset,
+                Some((sc.parent_para_idx, sc.control_idx, sc.cell_idx)),
+                None,
+            ),
+            (Some(sc), Some(ec)) => {
+                let path_json = cell_path_to_json(&sc.as_tuples());
+                self.core.get_selection_rects_in_cell_by_path_native(
+                    start.section_idx,
+                    sc.parent_para_idx,
+                    &path_json,
+                    sc.inner_para_idx(),
+                    start.char_offset,
+                    ec.inner_para_idx(),
+                    end.char_offset,
+                    None,
+                )
+            }
+            _ => return Vec::new(),
+        };
+        let Ok(json_str) = raw else {
+            return Vec::new();
+        };
+        let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&json_str) else {
+            return Vec::new();
+        };
+        arr.into_iter()
+            .filter_map(|v| {
+                let page_index = v.get("pageIndex").and_then(Value::as_u64)? as u32;
+                let x = v.get("x").and_then(Value::as_f64)? as f32;
+                let y = v.get("y").and_then(Value::as_f64)? as f32;
+                let width = v.get("width").and_then(Value::as_f64)? as f32;
+                let height = v.get("height").and_then(Value::as_f64)? as f32;
+                (width > 0.0 || height > 0.0).then_some(HwpSelectionRect { page_index, x, y, width: width.max(2.0), height: height.max(4.0) })
+            })
+            .collect()
+    }
+
+    /// Extract plain text across a single- or multi-paragraph selection, joining paragraphs with `\n`.
+    pub fn get_text_in_selection(&self, a: &HwpCursor, b: &HwpCursor) -> Option<String> {
+        let (start, end) = normalize_selection(a, b)?;
+        if start.same_paragraph(&end) {
+            return self.get_text_in_current_para(&start, start.char_offset, end.char_offset);
+        }
+        let p_start = start.para_in_container();
+        let p_end = end.para_in_container();
+        let mut parts = Vec::with_capacity(p_end.saturating_sub(p_start) + 1);
+        for p in p_start..=p_end {
+            let cur = self.cursor_at_para_in_group(&start, p, 0);
+            let len = self.current_para_len(&cur);
+            let (from, to) = if p == p_start {
+                (start.char_offset.min(len), len)
+            } else if p == p_end {
+                (0, end.char_offset.min(len))
+            } else {
+                (0, len)
+            };
+            parts.push(self.get_text_in_current_para(&cur, from, to).unwrap_or_default());
+        }
+        Some(parts.join("\n"))
+    }
+
+    /// Delete a single- or multi-paragraph selection as one undoable operation.
+    pub fn delete_selection(&mut self, cursor: &mut HwpCursor, a: &HwpCursor, b: &HwpCursor) -> Result<(), HwpImportError> {
+        let Some((start, end)) = normalize_selection(a, b) else {
+            return Ok(());
+        };
+        if start.same_paragraph(&end) {
+            let mut target = start.clone();
+            self.delete_range_in_current_para(&mut target, start.char_offset, end.char_offset)?;
+            *cursor = target;
+            return Ok(());
+        }
+        self.flush_deferred_before_op();
+        let saved = cursor.clone();
+        self.with_undo_snapshot("delete_selection", saved, |core| {
+            let res = match (&start.cell, &end.cell) {
+                (None, None) => core.delete_range_native(start.section_idx, start.para_idx, start.char_offset, end.para_idx, end.char_offset, None),
+                (Some(sc), Some(ec)) if sc.cell_path.len() <= 1 && ec.cell_path.len() <= 1 => core.delete_range_native(
+                    start.section_idx,
+                    sc.inner_para_idx(),
+                    start.char_offset,
+                    ec.inner_para_idx(),
+                    end.char_offset,
+                    Some((sc.parent_para_idx, sc.control_idx, sc.cell_idx)),
+                ),
+                (Some(sc), Some(ec)) => {
+                    let path = sc.as_tuples();
+                    core.delete_range_in_cell_by_path(
+                        start.section_idx,
+                        sc.parent_para_idx,
+                        &path,
+                        sc.inner_para_idx(),
+                        start.char_offset,
+                        ec.inner_para_idx(),
+                        end.char_offset,
+                    )
+                }
+                _ => return Err(HwpImportError::Parse("selection spans different containers".into())),
+            };
+            res.map(|_| ()).map_err(map_core_error)
+        })?;
+        *cursor = start;
+        self.last_edit_hint = HwpEditHint { dirty_band: None, flow_changed: true, deferred_pagination: false };
+        Ok(())
+    }
+
+    /// Apply character formatting across a single- or multi-paragraph selection in one undo step.
+    pub fn apply_char_format_selection(&mut self, a: &HwpCursor, b: &HwpCursor, props: &Value) -> Result<(), HwpImportError> {
+        let Some((start, end)) = normalize_selection(a, b) else {
+            return self.apply_char_format(a, None, props);
+        };
+        if start.same_paragraph(&end) {
+            return self.apply_char_format(&start, Some((start.char_offset, end.char_offset)), props);
+        }
+        let p_start = start.para_in_container();
+        let p_end = end.para_in_container();
+        let mut ranges = Vec::with_capacity(p_end.saturating_sub(p_start) + 1);
+        for p in p_start..=p_end {
+            let cur = self.cursor_at_para_in_group(&start, p, 0);
+            let len = self.current_para_len(&cur);
+            let (from, to) = if p == p_start {
+                (start.char_offset.min(len), len)
+            } else if p == p_end {
+                (0, end.char_offset.min(len))
+            } else {
+                (0, len)
+            };
+            if from < to {
+                ranges.push((p, from, to));
+            }
+        }
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        self.flush_deferred_before_op();
+        let props_json = props.to_string();
+        let saved = start.clone();
+        self.with_undo_snapshot("apply_char_format_selection", saved.clone(), |core| {
+            for (p, from, to) in ranges {
+                let res = if let Some(cell) = &saved.cell {
+                    if cell.cell_path.len() > 1 {
+                        let mut path = cell.as_tuples();
+                        if let Some(last) = path.last_mut() {
+                            last.2 = p;
+                        }
+                        core.apply_char_format_in_cell_by_path(saved.section_idx, cell.parent_para_idx, &path, from, to, &props_json)
+                    } else {
+                        core.apply_char_format_in_cell_native(
+                            saved.section_idx,
+                            cell.parent_para_idx,
+                            cell.control_idx,
+                            cell.cell_idx,
+                            p,
+                            from,
+                            to,
+                            &props_json,
+                        )
+                    }
+                } else {
+                    core.apply_char_format_native(saved.section_idx, p, from, to, &props_json)
+                };
+                res.map(|_| ()).map_err(map_core_error)?;
+            }
+            Ok(())
+        })?;
+        self.last_edit_hint = HwpEditHint { dirty_band: None, flow_changed: true, deferred_pagination: false };
+        Ok(())
+    }
+
+    // ─── Table row / column operations ─────────────────────────────────────────
+
+    /// Return table cell row/col index and table dimensions if `cursor` is inside a table cell.
+    pub fn table_cell_info(&self, cursor: &HwpCursor) -> Option<HwpTableCellInfo> {
+        let cell = cursor.cell.as_ref()?;
+        let (table, cell_idx) = resolve_table_and_cell(self.core.document(), cursor.section_idx, cell)?;
+        let c = table.cells.get(cell_idx)?;
+        Some(HwpTableCellInfo { row_idx: c.row, col_idx: c.col, row_count: table.row_count, col_count: table.col_count })
+    }
+
+    fn update_cursor_after_table_edit(&self, cursor: &mut HwpCursor, target_row: u16, target_col: u16) {
+        let Some(cell) = cursor.cell.as_mut() else {
+            return;
+        };
+        let Some((table, _)) = resolve_table_and_cell(self.core.document(), cursor.section_idx, cell).or_else(|| {
+            let mut probe = cell.clone();
+            probe.cell_idx = 0;
+            if let Some(last) = probe.cell_path.last_mut() {
+                last.cell_index = 0;
+                last.cell_para_index = 0;
+            }
+            resolve_table_and_cell(self.core.document(), cursor.section_idx, &probe)
+        }) else {
+            return;
+        };
+        let r = target_row.min(table.row_count.saturating_sub(1));
+        let c = target_col.min(table.col_count.saturating_sub(1));
+        if let Some(new_cell_idx) = find_cell_index_for_pos(table, r, c) {
+            if cell.cell_path.len() <= 1 {
+                cell.cell_idx = new_cell_idx;
+                cell.cell_para_idx = 0;
+            }
+            if let Some(last) = cell.cell_path.last_mut() {
+                last.cell_index = new_cell_idx;
+                last.cell_para_index = 0;
+            }
+            cursor.char_offset = 0;
+        }
+    }
+
+    /// Insert a row above or below the cell at `cursor` (supports nested tables).
+    pub fn insert_table_row(&mut self, cursor: &mut HwpCursor, below: bool) -> Result<(), HwpImportError> {
+        let info = self.table_cell_info(cursor).ok_or_else(|| HwpImportError::Parse("Cursor is not inside a table cell".into()))?;
+        let Some(cell) = cursor.cell.clone() else {
+            return Err(HwpImportError::Parse("Cursor is not inside a table cell".into()));
+        };
+        self.flush_deferred_before_op();
+        let saved = cursor.clone();
+        self.with_undo_snapshot("insert_table_row", saved.clone(), |core| {
+            let res = if cell.cell_path.len() > 1 {
+                let path = cell.as_tuples();
+                core.insert_table_row_by_path_native(saved.section_idx, cell.parent_para_idx, &path, info.row_idx, below)
+            } else {
+                core.insert_table_row_native(saved.section_idx, cell.parent_para_idx, cell.control_idx, info.row_idx, below)
+            };
+            res.map(|_| ()).map_err(map_core_error)
+        })?;
+        let next_row = if below { info.row_idx } else { info.row_idx.saturating_add(1) };
+        self.update_cursor_after_table_edit(cursor, next_row, info.col_idx);
+        self.last_edit_hint = HwpEditHint { dirty_band: None, flow_changed: true, deferred_pagination: false };
+        Ok(())
+    }
+
+    /// Insert a column left or right of the cell at `cursor` (supports nested tables).
+    pub fn insert_table_column(&mut self, cursor: &mut HwpCursor, right: bool) -> Result<(), HwpImportError> {
+        let info = self.table_cell_info(cursor).ok_or_else(|| HwpImportError::Parse("Cursor is not inside a table cell".into()))?;
+        let Some(cell) = cursor.cell.clone() else {
+            return Err(HwpImportError::Parse("Cursor is not inside a table cell".into()));
+        };
+        self.flush_deferred_before_op();
+        let saved = cursor.clone();
+        self.with_undo_snapshot("insert_table_column", saved.clone(), |core| {
+            let res = if cell.cell_path.len() > 1 {
+                let path = cell.as_tuples();
+                core.insert_table_column_by_path_native(saved.section_idx, cell.parent_para_idx, &path, info.col_idx, right)
+            } else {
+                core.insert_table_column_native(saved.section_idx, cell.parent_para_idx, cell.control_idx, info.col_idx, right)
+            };
+            res.map(|_| ()).map_err(map_core_error)
+        })?;
+        let next_col = if right { info.col_idx } else { info.col_idx.saturating_add(1) };
+        self.update_cursor_after_table_edit(cursor, info.row_idx, next_col);
+        self.last_edit_hint = HwpEditHint { dirty_band: None, flow_changed: true, deferred_pagination: false };
+        Ok(())
+    }
+
+    /// Delete the row containing `cursor` (refuses to delete the last remaining row).
+    pub fn delete_table_row(&mut self, cursor: &mut HwpCursor) -> Result<(), HwpImportError> {
+        let info = self.table_cell_info(cursor).ok_or_else(|| HwpImportError::Parse("Cursor is not inside a table cell".into()))?;
+        if info.row_count <= 1 {
+            return Err(HwpImportError::Parse("Cannot delete the last row of a table".into()));
+        }
+        let Some(cell) = cursor.cell.clone() else {
+            return Err(HwpImportError::Parse("Cursor is not inside a table cell".into()));
+        };
+        self.flush_deferred_before_op();
+        let saved = cursor.clone();
+        self.with_undo_snapshot("delete_table_row", saved.clone(), |core| {
+            let res = if cell.cell_path.len() > 1 {
+                let path = cell.as_tuples();
+                core.delete_table_row_by_path_native(saved.section_idx, cell.parent_para_idx, &path, info.row_idx)
+            } else {
+                core.delete_table_row_native(saved.section_idx, cell.parent_para_idx, cell.control_idx, info.row_idx)
+            };
+            res.map(|_| ()).map_err(map_core_error)
+        })?;
+        let next_row = info.row_idx.min(info.row_count.saturating_sub(2));
+        self.update_cursor_after_table_edit(cursor, next_row, info.col_idx);
+        self.last_edit_hint = HwpEditHint { dirty_band: None, flow_changed: true, deferred_pagination: false };
+        Ok(())
+    }
+
+    /// Delete the column containing `cursor` (refuses to delete the last remaining column).
+    pub fn delete_table_column(&mut self, cursor: &mut HwpCursor) -> Result<(), HwpImportError> {
+        let info = self.table_cell_info(cursor).ok_or_else(|| HwpImportError::Parse("Cursor is not inside a table cell".into()))?;
+        if info.col_count <= 1 {
+            return Err(HwpImportError::Parse("Cannot delete the last column of a table".into()));
+        }
+        let Some(cell) = cursor.cell.clone() else {
+            return Err(HwpImportError::Parse("Cursor is not inside a table cell".into()));
+        };
+        self.flush_deferred_before_op();
+        let saved = cursor.clone();
+        self.with_undo_snapshot("delete_table_column", saved.clone(), |core| {
+            let res = if cell.cell_path.len() > 1 {
+                let path = cell.as_tuples();
+                core.delete_table_column_by_path_native(saved.section_idx, cell.parent_para_idx, &path, info.col_idx)
+            } else {
+                core.delete_table_column_native(saved.section_idx, cell.parent_para_idx, cell.control_idx, info.col_idx)
+            };
+            res.map(|_| ()).map_err(map_core_error)
+        })?;
+        let next_col = info.col_idx.min(info.col_count.saturating_sub(2));
+        self.update_cursor_after_table_edit(cursor, info.row_idx, next_col);
+        self.last_edit_hint = HwpEditHint { dirty_band: None, flow_changed: true, deferred_pagination: false };
+        Ok(())
+    }
+
+    // ─── Picture insertion ─────────────────────────────────────────────────────
+
+    fn available_width_hu(&self, cursor: &HwpCursor) -> u32 {
+        let doc = self.core.document();
+        if let Some(cell) = &cursor.cell
+            && let Some((table, cell_idx)) = resolve_table_and_cell(doc, cursor.section_idx, cell)
+            && let Some(c) = table.cells.get(cell_idx)
+        {
+            let pad = if c.apply_inner_margin { &c.padding } else { &table.padding };
+            let h_pad = (pad.left.max(0) as u32).saturating_add(pad.right.max(0) as u32);
+            return c.width.saturating_sub(h_pad).max(1440);
+        }
+        if let Some(section) = doc.sections.get(cursor.section_idx) {
+            let pd = &section.section_def.page_def;
+            let content = pd.width.saturating_sub(pd.margin_left).saturating_sub(pd.margin_right).saturating_sub(pd.margin_gutter);
+            if content > 0 {
+                return content;
+            }
+        }
+        42520
+    }
+
+    /// Insert a PNG/JPEG/GIF/BMP image at `cursor` (inside cell if cursor is in a table cell).
+    /// Scales down proportionally when the 96-DPI natural width exceeds the available width.
+    pub fn insert_picture(
+        &mut self,
+        cursor: &mut HwpCursor,
+        image_data: &[u8],
+        extension: &str,
+        description: &str,
+    ) -> Result<(u32, u32), HwpImportError> {
+        if image_data.is_empty() {
+            return Err(HwpImportError::Parse("Image file is empty".into()));
+        }
+        let ext_owned = extension.trim_start_matches('.').to_ascii_lowercase();
+        let norm_ext = match ext_owned.as_str() {
+            "jpeg" | "jpg" => "jpg",
+            "png" => "png",
+            "gif" => "gif",
+            "bmp" => "bmp",
+            _ => sniff_image_extension(image_data)
+                .ok_or_else(|| HwpImportError::Unsupported("Unsupported image format (supported: PNG, JPEG, GIF, BMP)".into()))?,
+        };
+        let (nat_w, nat_h) =
+            parse_image_dimensions(image_data, norm_ext).ok_or_else(|| HwpImportError::Parse("Failed to read image dimensions".into()))?;
+        // 96 DPI -> 7200 HWPUNIT / 96 px = 75 HWPUNIT per pixel.
+        let mut width_hu = u64::from(nat_w).saturating_mul(75);
+        let mut height_hu = u64::from(nat_h).saturating_mul(75);
+        let max_w = u64::from(self.available_width_hu(cursor));
+        if width_hu > max_w && width_hu > 0 {
+            height_hu = height_hu.saturating_mul(max_w) / width_hu;
+            width_hu = max_w;
+        }
+        let w_hu = width_hu.clamp(100, u64::from(u32::MAX)) as u32;
+        let h_hu = height_hu.clamp(100, u64::from(u32::MAX)) as u32;
+
+        self.flush_deferred_before_op();
+        let saved = cursor.clone();
+        self.with_undo_snapshot("insert_picture", saved.clone(), |core| {
+            let res = if let Some(cell) = &saved.cell {
+                let path = if cell.cell_path.is_empty() { vec![(cell.control_idx, cell.cell_idx, cell.cell_para_idx)] } else { cell.as_tuples() };
+                core.insert_picture_in_cell_native(
+                    saved.section_idx,
+                    cell.parent_para_idx,
+                    saved.char_offset,
+                    &path,
+                    image_data,
+                    w_hu,
+                    h_hu,
+                    nat_w,
+                    nat_h,
+                    norm_ext,
+                    description,
+                    None,
+                    None,
+                )
+            } else {
+                core.insert_picture_native(
+                    saved.section_idx,
+                    saved.para_idx,
+                    saved.char_offset,
+                    &[],
+                    image_data,
+                    w_hu,
+                    h_hu,
+                    nat_w,
+                    nat_h,
+                    norm_ext,
+                    description,
+                    None,
+                    None,
+                )
+            };
+            res.map(|_| ()).map_err(map_core_error)
+        })?;
+        self.last_edit_hint = HwpEditHint { dirty_band: None, flow_changed: true, deferred_pagination: false };
+        Ok((w_hu, h_hu))
+    }
+
+    // ─── Find & Replace ────────────────────────────────────────────────────────
+
+    /// Search body and top-level table cells for `query`, wrapping around the document.
+    pub fn find_text(&self, from: &HwpCursor, query: &str, forward: bool, case_sensitive: bool) -> Result<Option<HwpFindMatch>, HwpImportError> {
+        if query.is_empty() {
+            return Ok(None);
+        }
+        let raw = self.core.search_all_text_native(query, case_sensitive, true).map_err(map_core_error)?;
+        let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) else {
+            return Ok(None);
+        };
+        let doc = self.core.document();
+        let mut hits: Vec<(HwpCursor, HwpCursor)> = Vec::new();
+        for v in arr {
+            if v.get("equationControl").is_some() || v.get("cellPath").is_some() {
+                continue;
+            }
+            let Some(sec) = v.get("sec").and_then(Value::as_u64).map(|n| n as usize) else { continue };
+            let Some(para) = v.get("para").and_then(Value::as_u64).map(|n| n as usize) else { continue };
+            let Some(char_offset) = v.get("charOffset").and_then(Value::as_u64).map(|n| n as usize) else { continue };
+            let Some(length) = v.get("length").and_then(Value::as_u64).map(|n| n as usize) else { continue };
+            if let Some(cc) = v.get("cellContext") {
+                let Some(parent_para) = cc.get("parentPara").and_then(Value::as_u64).map(|n| n as usize) else { continue };
+                let Some(ctrl_idx) = cc.get("ctrlIdx").and_then(Value::as_u64).map(|n| n as usize) else { continue };
+                let Some(cell_idx) = cc.get("cellIdx").and_then(Value::as_u64).map(|n| n as usize) else { continue };
+                let Some(cell_para) = cc.get("cellPara").and_then(Value::as_u64).map(|n| n as usize) else { continue };
+                if !is_table_control_at(doc, sec, parent_para, ctrl_idx) {
+                    continue;
+                }
+                let cell = HwpCellTarget {
+                    parent_para_idx: parent_para,
+                    control_idx: ctrl_idx,
+                    cell_idx,
+                    cell_para_idx: cell_para,
+                    cell_path: vec![HwpCellPathStep { control_index: ctrl_idx, cell_index: cell_idx, cell_para_index: cell_para }],
+                };
+                let start = HwpCursor { section_idx: sec, para_idx: parent_para, char_offset, cell: Some(cell) };
+                let mut end = start.clone();
+                end.char_offset = char_offset.saturating_add(length);
+                hits.push((start, end));
+            } else {
+                let start = HwpCursor { section_idx: sec, para_idx: para, char_offset, cell: None };
+                let mut end = start.clone();
+                end.char_offset = char_offset.saturating_add(length);
+                hits.push((start, end));
+            }
+        }
+        if hits.is_empty() {
+            return Ok(None);
+        }
+        let from_key = search_order_key(from);
+        let (idx, wrapped) = if forward {
+            match hits.iter().position(|(s, _)| search_order_key(s) >= from_key) {
+                Some(i) => (i, false),
+                None => (0, true),
+            }
+        } else {
+            match hits.iter().rposition(|(s, _)| search_order_key(s) < from_key) {
+                Some(i) => (i, false),
+                None => (hits.len() - 1, true),
+            }
+        };
+        let total_matches = hits.len();
+        let (start, end) = hits.swap_remove(idx);
+        Ok(Some(HwpFindMatch { start, end, total_matches, match_index: idx, wrapped }))
+    }
+
+    /// Replace a matched range within a single body or flat table-cell paragraph.
+    pub fn replace_selection_match(
+        &mut self,
+        cursor: &mut HwpCursor,
+        start: &HwpCursor,
+        end: &HwpCursor,
+        replacement: &str,
+    ) -> Result<HwpCursor, HwpImportError> {
+        if !start.same_paragraph(end) {
+            return Err(HwpImportError::Parse("Match replacement must lie within a single paragraph".into()));
+        }
+        let offset = start.char_offset.min(end.char_offset);
+        let count = end.char_offset.abs_diff(start.char_offset);
+        self.flush_deferred_before_op();
+        let saved = cursor.clone();
+        let start_clone = start.clone();
+        self.with_undo_snapshot("replace_one", saved, |core| {
+            if let Some(cell) = &start_clone.cell {
+                if cell.cell_path.len() > 1 {
+                    let path = cell.as_tuples();
+                    if count > 0 {
+                        core.delete_text_in_cell_by_path(start_clone.section_idx, cell.parent_para_idx, &path, offset, count)
+                            .map_err(map_core_error)?;
+                    }
+                    if !replacement.is_empty() {
+                        core.insert_text_in_cell_by_path(start_clone.section_idx, cell.parent_para_idx, &path, offset, replacement)
+                            .map_err(map_core_error)?;
+                    }
+                } else {
+                    if count > 0 {
+                        core.delete_text_in_cell_native(
+                            start_clone.section_idx,
+                            cell.parent_para_idx,
+                            cell.control_idx,
+                            cell.cell_idx,
+                            cell.cell_para_idx,
+                            offset,
+                            count,
+                        )
+                        .map_err(map_core_error)?;
+                    }
+                    if !replacement.is_empty() {
+                        core.insert_text_in_cell_native(
+                            start_clone.section_idx,
+                            cell.parent_para_idx,
+                            cell.control_idx,
+                            cell.cell_idx,
+                            cell.cell_para_idx,
+                            offset,
+                            replacement,
+                        )
+                        .map_err(map_core_error)?;
+                    }
+                }
+            } else {
+                core.replace_text_native(start_clone.section_idx, start_clone.para_idx, offset, count, replacement).map_err(map_core_error)?;
+            }
+            Ok(())
+        })?;
+        let mut after = start.clone();
+        after.char_offset = offset.saturating_add(replacement.chars().count());
+        *cursor = after.clone();
+        self.last_edit_hint = HwpEditHint { dirty_band: None, flow_changed: true, deferred_pagination: false };
+        Ok(after)
+    }
+
+    /// Replace all occurrences of `query` with `replacement` across the document in one undo step.
+    pub fn replace_all_text(
+        &mut self,
+        cursor: &mut HwpCursor,
+        query: &str,
+        replacement: &str,
+        case_sensitive: bool,
+    ) -> Result<usize, HwpImportError> {
+        if query.is_empty() {
+            return Ok(0);
+        }
+        self.flush_deferred_before_op();
+        let saved = cursor.clone();
+        let raw = self
+            .with_undo_snapshot("replace_all", saved, |core| core.replace_all_native(query, replacement, case_sensitive).map_err(map_core_error))?;
+        let count = json_usize_field(&raw, "count").unwrap_or(0);
+        cursor.char_offset = cursor.char_offset.min(self.current_para_len(cursor));
+        self.last_edit_hint = HwpEditHint { dirty_band: None, flow_changed: count > 0, deferred_pagination: false };
+        Ok(count)
     }
 }
