@@ -17,8 +17,8 @@ use craft::ui::display::Divider;
 use craft::ui::menu::{Menu, MenuItem};
 use egui::{Color32, ColorImage, Rect, Stroke, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2};
 use hanwordcraft_hwp::{
-    HwpCharProps, HwpCursor, HwpCursorRect, HwpFormat, HwpParaProps, HwpSession, RenderedHwpPage, hwp_perf_enabled, is_hwp_path, log_hwp_perf,
-    rasterize_page_svg_timed,
+    HwpCharProps, HwpCursor, HwpCursorRect, HwpEditHint, HwpFormat, HwpPageLayerTree, HwpParaProps, HwpSession, HwpSkiaRasterizer, RenderedHwpBand,
+    RenderedHwpPage, hwp_perf_enabled, is_hwp_path, log_hwp_perf,
 };
 use serde_json::{Value, json};
 
@@ -30,22 +30,21 @@ const MAX_CACHED_TEXTURES: usize = 24;
 const PAGE_GAP_Y: f32 = 16.0;
 const PAGE_MARGIN_X: f32 = 24.0;
 const ADJACENT_PAGE_DEBOUNCE_SECS: f64 = 0.25;
+const DEFERRED_PAGINATION_FLUSH_SECS: f64 = 0.30;
 
 struct CachedPageTexture {
     texture: TextureHandle,
     logical_size: Vec2,
-    svg_hash: u64,
+    width_px: u32,
+    height_px: u32,
+    cached_tree: Option<HwpPageLayerTree>,
     scale_key: u32,
     revision: u64,
 }
 
-fn hash_svg(svg: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in svg.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
+enum RasterJobKind {
+    FullPage,
+    PartialBand { y_min: f32, y_max: f32 },
 }
 
 struct RasterJob {
@@ -53,16 +52,20 @@ struct RasterJob {
     scale: f32,
     scale_key: u32,
     revision: u64,
-    svg_hash: u64,
-    svg: String,
+    kind: RasterJobKind,
+    tree: HwpPageLayerTree,
+}
+
+enum RasterResultKind {
+    FullPage { tree: HwpPageLayerTree, page: RenderedHwpPage },
+    PartialBand { band: RenderedHwpBand },
 }
 
 struct RasterResult {
     page_index: u32,
     scale_key: u32,
     revision: u64,
-    svg_hash: u64,
-    page: RenderedHwpPage,
+    kind: RasterResultKind,
 }
 
 #[derive(Default)]
@@ -74,6 +77,11 @@ struct RasterQueue {
 
 impl RasterQueue {
     fn enqueue(&mut self, job: RasterJob) {
+        if matches!(job.kind, RasterJobKind::PartialBand { .. })
+            && self.pending.iter().any(|existing| existing.page_index == job.page_index && matches!(existing.kind, RasterJobKind::FullPage))
+        {
+            return;
+        }
         self.pending.retain(|existing| existing.page_index != job.page_index);
         self.pending.push(job);
     }
@@ -85,12 +93,16 @@ struct PageRasterWorker {
 }
 
 impl PageRasterWorker {
-    fn spawn(ctx: egui::Context) -> Option<Self> {
+    fn spawn(ctx: egui::Context, embedded_fonts: Arc<[Vec<u8>]>) -> Option<Self> {
         let shared = Arc::new((Mutex::new(RasterQueue::default()), Condvar::new()));
         let worker_shared = Arc::clone(&shared);
         let handle = std::thread::Builder::new()
             .name("hwp-page-raster".into())
             .spawn(move || {
+                let Ok(rasterizer) = HwpSkiaRasterizer::new(&embedded_fonts) else {
+                    log::warn!("failed to initialize HwpSkiaRasterizer on worker thread");
+                    return;
+                };
                 let (lock, cvar) = &*worker_shared;
                 loop {
                     let job = {
@@ -106,30 +118,47 @@ impl PageRasterWorker {
                         };
                         job
                     };
-                    if let Ok((page, timings)) = rasterize_page_svg_timed(job.page_index, &job.svg, job.scale) {
-                        if hwp_perf_enabled() {
-                            log_hwp_perf(format_args!(
-                                "raster page={} rev={} scale={:.2} px={}x{} usvg={:.2}ms resvg={:.2}ms total={:.2}ms",
-                                job.page_index,
-                                job.revision,
-                                job.scale,
-                                page.width_px,
-                                page.height_px,
-                                timings.usvg_parse_ms,
-                                timings.resvg_render_ms,
-                                timings.usvg_parse_ms + timings.resvg_render_ms,
-                            ));
+                    let result_kind = match job.kind {
+                        RasterJobKind::FullPage => rasterizer.render_page_timed(job.page_index, &job.tree, job.scale).ok().map(|(page, timings)| {
+                            if hwp_perf_enabled() {
+                                log_hwp_perf(format_args!(
+                                    "skia_full page={} rev={} scale={:.2} px={}x{} skia={:.2}ms",
+                                    job.page_index, job.revision, job.scale, page.width_px, page.height_px, timings.raster_ms,
+                                ));
+                            }
+                            RasterResultKind::FullPage { tree: job.tree, page }
+                        }),
+                        RasterJobKind::PartialBand { y_min, y_max } => {
+                            rasterizer.render_band_timed(job.page_index, &job.tree, job.scale, y_min, y_max).ok().map(|(band, timings)| {
+                                if hwp_perf_enabled() {
+                                    log_hwp_perf(format_args!(
+                                        "skia_band page={} rev={} scale={:.2} y={} px={}x{} skia={:.2}ms",
+                                        job.page_index,
+                                        job.revision,
+                                        job.scale,
+                                        band.band_y_px,
+                                        band.width_px,
+                                        band.band_height_px,
+                                        timings.raster_ms,
+                                    ));
+                                }
+                                RasterResultKind::PartialBand { band }
+                            })
                         }
-                        let result = RasterResult {
-                            page_index: job.page_index,
-                            scale_key: job.scale_key,
-                            revision: job.revision,
-                            svg_hash: job.svg_hash,
-                            page,
-                        };
+                    };
+                    if let Some(kind) = result_kind {
+                        let result = RasterResult { page_index: job.page_index, scale_key: job.scale_key, revision: job.revision, kind };
                         let mut queue = lock.lock().unwrap_or_else(PoisonError::into_inner);
                         if queue.shutdown {
                             return;
+                        }
+                        let is_partial = matches!(result.kind, RasterResultKind::PartialBand { .. });
+                        if is_partial
+                            && queue.completed.iter().any(|existing| {
+                                existing.page_index == result.page_index && matches!(existing.kind, RasterResultKind::FullPage { .. })
+                            })
+                        {
+                            continue;
                         }
                         queue.completed.retain(|existing| existing.page_index != result.page_index);
                         queue.completed.push(result);
@@ -180,7 +209,11 @@ pub(crate) struct HwpEditorState {
     pub(crate) current_page: u32,
     page_textures: HashMap<u32, CachedPageTexture>,
     page_sizes: HashMap<u32, Vec2>,
-    in_flight: HashMap<u32, (u64, u32, u64)>,
+    in_flight: HashMap<u32, (u64, u32)>,
+    pending_dirty_bands: HashMap<u32, (f32, f32)>,
+    force_full_page_rev: HashMap<u32, u64>,
+    deferred_pagination_at: Option<f64>,
+    last_scale_key: u32,
     raster_worker: Option<PageRasterWorker>,
     rendered_rev: u64,
     cached_cursor_rect: Option<(u64, HwpCursor, Option<HwpCursorRect>)>,
@@ -212,6 +245,10 @@ impl HwpEditorState {
             page_textures: HashMap::new(),
             page_sizes: HashMap::new(),
             in_flight: HashMap::new(),
+            pending_dirty_bands: HashMap::new(),
+            force_full_page_rev: HashMap::new(),
+            deferred_pagination_at: None,
+            last_scale_key: 100,
             raster_worker: None,
             rendered_rev: rev,
             cached_cursor_rect: None,
@@ -293,6 +330,48 @@ impl HwpEditorState {
         self.last_caret_move_time = time;
     }
 
+    fn record_edit_hint(&mut self, hint: HwpEditHint, now: f64) {
+        let rev = self.session.revision();
+        self.deferred_pagination_at = hint.deferred_pagination.then_some(now);
+        if !hint.flow_changed
+            && let Some(band) = hint.dirty_band
+        {
+            let can_partial = self.page_textures.get(&band.page_index).is_some_and(|entry| {
+                entry.scale_key == self.last_scale_key && self.force_full_page_rev.get(&band.page_index).is_none_or(|&req| req <= entry.revision)
+            });
+            if can_partial {
+                self.pending_dirty_bands
+                    .entry(band.page_index)
+                    .and_modify(|existing| {
+                        existing.0 = existing.0.min(band.y_min);
+                        existing.1 = existing.1.max(band.y_max);
+                    })
+                    .or_insert((band.y_min, band.y_max));
+                return;
+            }
+            self.pending_dirty_bands.remove(&band.page_index);
+            self.force_full_page_rev.insert(band.page_index, rev);
+            return;
+        }
+        self.pending_dirty_bands.clear();
+        let pages: Vec<u32> = self.page_textures.keys().copied().collect();
+        for page in pages {
+            self.force_full_page_rev.insert(page, rev);
+        }
+        self.force_full_page_rev.insert(self.current_page, rev);
+    }
+
+    fn flush_deferred_if_needed(&mut self, now: f64) -> bool {
+        if self.session.flush_deferred_pagination() {
+            let hint = self.session.take_last_edit_hint();
+            self.record_edit_hint(hint, now);
+            self.invalidate_cache_if_needed(now);
+            return true;
+        }
+        self.deferred_pagination_at = None;
+        false
+    }
+
     fn invalidate_cache_if_needed(&mut self, now: f64) {
         let rev = self.session.revision();
         if self.rendered_rev != rev {
@@ -303,10 +382,17 @@ impl HwpEditorState {
             if page_count != self.last_page_count {
                 self.last_page_count = page_count;
                 self.page_count_changed_rev = rev;
+                self.pending_dirty_bands.clear();
+                let pages: Vec<u32> = self.page_textures.keys().copied().collect();
+                for page in pages {
+                    self.force_full_page_rev.insert(page, rev);
+                }
             }
             self.page_textures.retain(|&page_index, _| page_index < page_count);
             self.page_sizes.retain(|&page_index, _| page_index < page_count);
             self.in_flight.retain(|&page_index, _| page_index < page_count);
+            self.pending_dirty_bands.retain(|&page_index, _| page_index < page_count);
+            self.force_full_page_rev.retain(|&page_index, _| page_index < page_count);
             self.last_edit_time = now;
             self.rendered_rev = rev;
         }
@@ -322,10 +408,9 @@ impl HwpEditorState {
         }
         let page_count = self.session.page_count();
         for res in completed {
-            if let Some(&(r, s, h)) = self.in_flight.get(&res.page_index)
+            if let Some(&(r, s)) = self.in_flight.get(&res.page_index)
                 && r == res.revision
                 && s == res.scale_key
-                && h == res.svg_hash
             {
                 self.in_flight.remove(&res.page_index);
             }
@@ -335,28 +420,87 @@ impl HwpEditorState {
             if self.page_textures.get(&res.page_index).is_some_and(|entry| entry.revision > res.revision) {
                 continue;
             }
-            let upload_start = hwp_perf_enabled().then(std::time::Instant::now);
-            let size = [res.page.width_px as usize, res.page.height_px as usize];
-            let image = ColorImage::from_rgba_premultiplied(size, &res.page.rgba_premul);
-            let name = format!("hwp-page-{}-{}-{}", res.page_index, res.scale_key, res.revision);
-            let texture = ctx.load_texture(name, image, TextureOptions::LINEAR);
-            if let Some(t0) = upload_start {
-                log_hwp_perf(format_args!(
-                    "upload page={} rev={} px={}x{} gpu_upload={:.2}ms",
-                    res.page_index,
-                    res.revision,
-                    res.page.width_px,
-                    res.page.height_px,
-                    t0.elapsed().as_secs_f64() * 1000.0
-                ));
+            match res.kind {
+                RasterResultKind::FullPage { tree, page } => {
+                    let upload_start = hwp_perf_enabled().then(std::time::Instant::now);
+                    let size = [page.width_px as usize, page.height_px as usize];
+                    let image = ColorImage::from_rgba_premultiplied(size, &page.rgba_premul);
+                    let name = format!("hwp-page-{}-{}-{}", res.page_index, res.scale_key, res.revision);
+                    let texture = ctx.load_texture(name, image, TextureOptions::LINEAR);
+                    if let Some(t0) = upload_start {
+                        log_hwp_perf(format_args!(
+                            "upload page={} rev={} px={}x{} gpu_upload={:.2}ms",
+                            res.page_index,
+                            res.revision,
+                            page.width_px,
+                            page.height_px,
+                            t0.elapsed().as_secs_f64() * 1000.0
+                        ));
+                    }
+                    let logical_size = vec2(page.logical_width, page.logical_height);
+                    self.page_sizes.insert(res.page_index, logical_size);
+                    self.evict_distant_textures(res.page_index);
+                    self.page_textures.insert(
+                        res.page_index,
+                        CachedPageTexture {
+                            texture,
+                            logical_size,
+                            width_px: page.width_px,
+                            height_px: page.height_px,
+                            cached_tree: Some(tree),
+                            scale_key: res.scale_key,
+                            revision: res.revision,
+                        },
+                    );
+                    if res.revision == self.rendered_rev {
+                        self.pending_dirty_bands.remove(&res.page_index);
+                    }
+                    if self.force_full_page_rev.get(&res.page_index).is_some_and(|&req| req <= res.revision) {
+                        self.force_full_page_rev.remove(&res.page_index);
+                    }
+                }
+                RasterResultKind::PartialBand { band } => {
+                    let force_blocked = self
+                        .force_full_page_rev
+                        .get(&res.page_index)
+                        .is_some_and(|&req| self.page_textures.get(&res.page_index).is_none_or(|entry| entry.revision < req));
+                    let mut applied = false;
+                    if !force_blocked
+                        && let Some(entry) = self.page_textures.get_mut(&res.page_index)
+                        && entry.scale_key == res.scale_key
+                        && entry.width_px == band.full_width_px
+                        && entry.height_px == band.full_height_px
+                        && entry.revision < res.revision
+                    {
+                        let upload_start = hwp_perf_enabled().then(std::time::Instant::now);
+                        let image = ColorImage::from_rgba_premultiplied([band.width_px as usize, band.band_height_px as usize], &band.rgba_premul);
+                        entry.texture.set_partial([0, band.band_y_px as usize], image, TextureOptions::LINEAR);
+                        entry.revision = res.revision;
+                        entry.cached_tree = None;
+                        applied = true;
+                        if let Some(t0) = upload_start {
+                            log_hwp_perf(format_args!(
+                                "upload_partial page={} rev={} band_y={} px={}x{} gpu_upload={:.2}ms",
+                                res.page_index,
+                                res.revision,
+                                band.band_y_px,
+                                band.width_px,
+                                band.band_height_px,
+                                t0.elapsed().as_secs_f64() * 1000.0
+                            ));
+                        }
+                    }
+                    if applied {
+                        if res.revision == self.rendered_rev {
+                            self.pending_dirty_bands.remove(&res.page_index);
+                        }
+                    } else {
+                        self.pending_dirty_bands.remove(&res.page_index);
+                        self.force_full_page_rev.insert(res.page_index, self.rendered_rev);
+                        ctx.request_repaint();
+                    }
+                }
             }
-            let logical_size = vec2(res.page.logical_width, res.page.logical_height);
-            self.page_sizes.insert(res.page_index, logical_size);
-            self.evict_distant_textures(res.page_index);
-            self.page_textures.insert(
-                res.page_index,
-                CachedPageTexture { texture, logical_size, svg_hash: res.svg_hash, scale_key: res.scale_key, revision: res.revision },
-            );
         }
     }
 
@@ -375,7 +519,7 @@ impl HwpEditorState {
             return self.page_textures.get(&page_index).map(|entry| (&entry.texture, entry.logical_size));
         }
 
-        if self.in_flight.get(&page_index).is_some_and(|&(r, s, _)| r == rev && s == scale_key) {
+        if self.in_flight.get(&page_index).is_some_and(|&(r, s)| r == rev && s == scale_key) {
             return self.page_textures.get(&page_index).map(|entry| (&entry.texture, entry.logical_size));
         }
 
@@ -393,50 +537,101 @@ impl HwpEditorState {
             return self.page_textures.get(&page_index).map(|entry| (&entry.texture, entry.logical_size));
         }
 
-        let svg_start = hwp_perf_enabled().then(std::time::Instant::now);
-        let Ok(svg) = self.session.render_page_svg(page_index) else {
+        let force_full = self
+            .force_full_page_rev
+            .get(&page_index)
+            .is_some_and(|&req| self.page_textures.get(&page_index).is_none_or(|entry| entry.revision < req));
+        let partial_band = if !force_full && has_cached_at_scale {
+            self.pending_dirty_bands.get(&page_index).copied().filter(|&(y_min, y_max)| {
+                let logical_h = self.page_sizes.get(&page_index).map_or(DEFAULT_PAGE_SIZE.y, |s| s.y).max(1.0);
+                (y_max - y_min) < logical_h * 0.75
+            })
+        } else {
+            None
+        };
+
+        let tree_start = hwp_perf_enabled().then(std::time::Instant::now);
+        let Ok(tree) = self.session.build_page_layer_tree(page_index) else {
             return self.page_textures.get(&page_index).map(|entry| (&entry.texture, entry.logical_size));
         };
-        let hash_start = svg_start.map(|_| std::time::Instant::now());
-        let svg_hash = hash_svg(&svg);
-        let reused = self.page_textures.get(&page_index).is_some_and(|entry| entry.svg_hash == svg_hash && entry.scale_key == scale_key);
-        if let (Some(t0), Some(t1)) = (svg_start, hash_start) {
-            let t2 = std::time::Instant::now();
-            log_hwp_perf(format_args!(
-                "svg page={} rev={} bytes={} svg={:.2}ms hash={:.2}ms reused={reused}",
-                page_index,
-                rev,
-                svg.len(),
-                t1.saturating_duration_since(t0).as_secs_f64() * 1000.0,
-                t2.saturating_duration_since(t1).as_secs_f64() * 1000.0,
-            ));
+        if let Some(t0) = tree_start {
+            log_hwp_perf(format_args!("tree page={} rev={} tree={:.2}ms", page_index, rev, t0.elapsed().as_secs_f64() * 1000.0));
         }
 
+        if let Some((y_min, y_max)) = partial_band {
+            if self.raster_worker.is_none() {
+                self.raster_worker = PageRasterWorker::spawn(ctx.clone(), self.session.embedded_font_data());
+            }
+            if let Some(worker) = self.raster_worker.as_ref() {
+                self.in_flight.insert(page_index, (rev, scale_key));
+                worker.submit(RasterJob {
+                    page_index,
+                    scale: render_scale,
+                    scale_key,
+                    revision: rev,
+                    kind: RasterJobKind::PartialBand { y_min, y_max },
+                    tree,
+                });
+                return self.page_textures.get(&page_index).map(|entry| (&entry.texture, entry.logical_size));
+            }
+            if let Ok(rasterizer) = HwpSkiaRasterizer::new(&self.session.embedded_font_data())
+                && let Ok((band, timings)) = rasterizer.render_band_timed(page_index, &tree, render_scale, y_min, y_max)
+            {
+                if hwp_perf_enabled() {
+                    log_hwp_perf(format_args!(
+                        "skia_band page={page_index} rev={rev} scale={render_scale:.2} y={} px={}x{} skia={:.2}ms sync_fallback=true",
+                        band.band_y_px, band.width_px, band.band_height_px, timings.raster_ms,
+                    ));
+                }
+                if let Some(entry) = self.page_textures.get_mut(&page_index)
+                    && entry.scale_key == scale_key
+                    && entry.width_px == band.full_width_px
+                    && entry.height_px == band.full_height_px
+                {
+                    let image = ColorImage::from_rgba_premultiplied([band.width_px as usize, band.band_height_px as usize], &band.rgba_premul);
+                    entry.texture.set_partial([0, band.band_y_px as usize], image, TextureOptions::LINEAR);
+                    entry.revision = rev;
+                    entry.cached_tree = None;
+                    self.pending_dirty_bands.remove(&page_index);
+                    return self.page_textures.get(&page_index).map(|entry| (&entry.texture, entry.logical_size));
+                }
+            }
+            self.pending_dirty_bands.remove(&page_index);
+            self.force_full_page_rev.insert(page_index, rev);
+            return self.page_textures.get(&page_index).map(|entry| (&entry.texture, entry.logical_size));
+        }
+
+        let reused = self
+            .page_textures
+            .get(&page_index)
+            .is_some_and(|entry| entry.scale_key == scale_key && entry.cached_tree.as_ref().is_some_and(|t| Arc::ptr_eq(t, &tree)));
         if reused {
             if let Some(entry) = self.page_textures.get_mut(&page_index) {
                 entry.revision = rev;
+            }
+            self.pending_dirty_bands.remove(&page_index);
+            if self.force_full_page_rev.get(&page_index).is_some_and(|&req| req <= rev) {
+                self.force_full_page_rev.remove(&page_index);
             }
             return self.page_textures.get(&page_index).map(|entry| (&entry.texture, entry.logical_size));
         }
 
         if self.raster_worker.is_none() {
-            self.raster_worker = PageRasterWorker::spawn(ctx.clone());
+            self.raster_worker = PageRasterWorker::spawn(ctx.clone(), self.session.embedded_font_data());
         }
         if let Some(worker) = self.raster_worker.as_ref() {
-            self.in_flight.insert(page_index, (rev, scale_key, svg_hash));
-            worker.submit(RasterJob { page_index, scale: render_scale, scale_key, revision: rev, svg_hash, svg });
+            self.in_flight.insert(page_index, (rev, scale_key));
+            worker.submit(RasterJob { page_index, scale: render_scale, scale_key, revision: rev, kind: RasterJobKind::FullPage, tree });
             return self.page_textures.get(&page_index).map(|entry| (&entry.texture, entry.logical_size));
         }
 
-        if let Ok((rendered, timings)) = rasterize_page_svg_timed(page_index, &svg, render_scale) {
+        if let Ok(rasterizer) = HwpSkiaRasterizer::new(&self.session.embedded_font_data())
+            && let Ok((rendered, timings)) = rasterizer.render_page_timed(page_index, &tree, render_scale)
+        {
             if hwp_perf_enabled() {
                 log_hwp_perf(format_args!(
-                    "raster page={page_index} rev={rev} scale={render_scale:.2} px={}x{} usvg={:.2}ms resvg={:.2}ms total={:.2}ms sync_fallback=true",
-                    rendered.width_px,
-                    rendered.height_px,
-                    timings.usvg_parse_ms,
-                    timings.resvg_render_ms,
-                    timings.usvg_parse_ms + timings.resvg_render_ms,
+                    "skia_full page={page_index} rev={rev} scale={render_scale:.2} px={}x{} skia={:.2}ms sync_fallback=true",
+                    rendered.width_px, rendered.height_px, timings.raster_ms,
                 ));
             }
             let upload_start = hwp_perf_enabled().then(std::time::Instant::now);
@@ -455,7 +650,22 @@ impl HwpEditorState {
             let logical_size = vec2(rendered.logical_width, rendered.logical_height);
             self.page_sizes.insert(page_index, logical_size);
             self.evict_distant_textures(page_index);
-            self.page_textures.insert(page_index, CachedPageTexture { texture, logical_size, svg_hash, scale_key, revision: rev });
+            self.page_textures.insert(
+                page_index,
+                CachedPageTexture {
+                    texture,
+                    logical_size,
+                    width_px: rendered.width_px,
+                    height_px: rendered.height_px,
+                    cached_tree: Some(tree),
+                    scale_key,
+                    revision: rev,
+                },
+            );
+            self.pending_dirty_bands.remove(&page_index);
+            if self.force_full_page_rev.get(&page_index).is_some_and(|&req| req <= rev) {
+                self.force_full_page_rev.remove(&page_index);
+            }
         }
         self.page_textures.get(&page_index).map(|entry| (&entry.texture, entry.logical_size))
     }
@@ -678,10 +888,12 @@ enum CharFormatOp {
 }
 
 fn apply_hwp_char_format_action(app: &mut WordApp, doc_id: u64, op: CharFormatOp, ctx: &egui::Context) {
+    let now = ctx.input(|i| i.time);
     let res = {
         let Some(state) = app.hwp_sessions.get_mut(&doc_id) else {
             return;
         };
+        state.flush_deferred_if_needed(now);
         let props = state.char_props_cached();
         let range = state.selected_range();
         let props_val = match op {
@@ -693,6 +905,8 @@ fn apply_hwp_char_format_action(app: &mut WordApp, doc_id: u64, op: CharFormatOp
         };
         let res = state.session.apply_char_format(&state.cursor, range, &props_val);
         if res.is_ok() {
+            let hint = state.session.take_last_edit_hint();
+            state.record_edit_hint(hint, now);
             app.session.dirty = state.session.is_dirty();
         }
         res
@@ -705,12 +919,16 @@ fn apply_hwp_char_format_action(app: &mut WordApp, doc_id: u64, op: CharFormatOp
 }
 
 fn apply_hwp_para_align(app: &mut WordApp, doc_id: u64, align: &str, ctx: &egui::Context) {
+    let now = ctx.input(|i| i.time);
     let res = {
         let Some(state) = app.hwp_sessions.get_mut(&doc_id) else {
             return;
         };
+        state.flush_deferred_if_needed(now);
         let res = state.session.apply_para_format(&state.cursor, &json!({"alignment": align}));
         if res.is_ok() {
+            let hint = state.session.take_last_edit_hint();
+            state.record_edit_hint(hint, now);
             app.session.dirty = state.session.is_dirty();
         }
         res
@@ -723,8 +941,11 @@ fn apply_hwp_para_align(app: &mut WordApp, doc_id: u64, align: &str, ctx: &egui:
 }
 
 fn switch_to_wordcraft_editor(app: &mut WordApp, doc_id: u64) {
-    let converted = match app.hwp_sessions.get(&doc_id) {
-        Some(state) => state.session.to_wordcraft_doc().map(|d| (d, state.is_dirty())),
+    let converted = match app.hwp_sessions.get_mut(&doc_id) {
+        Some(state) => {
+            let _ = state.session.flush_deferred_pagination();
+            state.session.to_wordcraft_doc().map(|d| (d, state.is_dirty()))
+        }
         None => return,
     };
     match converted {
@@ -785,6 +1006,15 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
             return;
         };
         let now = ctx.input(|i| i.time);
+        if let Some(deferred_at) = state.deferred_pagination_at {
+            let elapsed = (now - deferred_at).max(0.0);
+            if elapsed >= DEFERRED_PAGINATION_FLUSH_SECS {
+                state.flush_deferred_if_needed(now);
+            } else {
+                let remaining = (DEFERRED_PAGINATION_FLUSH_SECS - elapsed).max(0.016);
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+            }
+        }
         state.invalidate_cache_if_needed(now);
         state.poll_raster_results(&ctx);
         handle_zoom_wheel(&ctx, full_rect, state);
@@ -792,6 +1022,10 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
         let ppp = ctx.pixels_per_point();
         let render_scale = (state.zoom * ppp).clamp(0.5, 3.5);
         let scale_key = (render_scale * 100.0).round() as u32;
+        if state.last_scale_key != scale_key {
+            state.pending_dirty_bands.clear();
+            state.last_scale_key = scale_key;
+        }
         let page_count = state.session.page_count();
         let cursor_rect = state.cursor_rect_cached();
         let selection = state.selected_range();
@@ -816,6 +1050,7 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
                         if state.selected_range().is_none()
                             && let Some(p) = pos
                         {
+                            state.flush_deferred_if_needed(now);
                             let lx = (p.x - page_rect.min.x) / state.zoom;
                             let ly = (p.y - page_rect.min.y) / state.zoom;
                             if let Some((hit, _)) = state.session.hit_test(page_index, lx, ly) {
@@ -966,6 +1201,7 @@ fn handle_page_pointer(
     if pressed {
         ctx.memory_mut(|m| m.request_focus(canvas_id));
         if let Some(pos) = response.interact_pointer_pos().or_else(|| ctx.input(|i| i.pointer.interact_pos())) {
+            state.flush_deferred_if_needed(now);
             let lx = (pos.x - page_rect.min.x) / state.zoom;
             let ly = (pos.y - page_rect.min.y) / state.zoom;
             if let Some((hit, _)) = state.session.hit_test(page_index, lx, ly) {
@@ -1069,13 +1305,15 @@ fn handle_canvas_events(app: &mut WordApp, doc_id: u64, ctx: &egui::Context) {
                 }
                 egui::Event::Text(text) => {
                     if !text.is_empty() && !text.chars().all(char::is_control) {
-                        match delete_selection_if_any(state) {
+                        match delete_selection_if_any(state, now) {
                             Ok(deleted) => {
                                 if deleted {
                                     mutated = true;
                                 }
                                 match state.session.insert_text(&mut state.cursor, &text) {
                                     Ok(()) => {
+                                        let hint = state.session.take_last_edit_hint();
+                                        state.record_edit_hint(hint, now);
                                         state.note_caret_moved(now);
                                         mutated = true;
                                     }
@@ -1105,11 +1343,13 @@ fn handle_canvas_events(app: &mut WordApp, doc_id: u64, ctx: &egui::Context) {
     }
 }
 
-fn delete_selection_if_any(state: &mut HwpEditorState) -> Result<bool, String> {
+fn delete_selection_if_any(state: &mut HwpEditorState, now: f64) -> Result<bool, String> {
     let Some((start, end)) = state.selected_range() else {
         return Ok(false);
     };
     state.session.delete_range_in_current_para(&mut state.cursor, start, end).map_err(|e| e.to_string())?;
+    let hint = state.session.take_last_edit_hint();
+    state.record_edit_hint(hint, now);
     state.clear_selection();
     Ok(true)
 }
@@ -1124,10 +1364,12 @@ fn apply_ime_event(state: &mut HwpEditorState, ime_ev: egui::ImeEvent, now: f64,
         egui::ImeEvent::Commit(text) => {
             state.ime_preedit.clear();
             if !text.is_empty() {
-                if delete_selection_if_any(state)? {
+                if delete_selection_if_any(state, now)? {
                     *mutated = true;
                 }
                 state.session.insert_text(&mut state.cursor, &text).map_err(|e| e.to_string())?;
+                let hint = state.session.take_last_edit_hint();
+                state.record_edit_hint(hint, now);
                 state.note_caret_moved(now);
                 *mutated = true;
             }
@@ -1140,34 +1382,42 @@ fn apply_ime_event(state: &mut HwpEditorState, ime_ev: egui::ImeEvent, now: f64,
 fn apply_key_event(state: &mut HwpEditorState, key: egui::Key, shift: bool, now: f64, mutated: &mut bool) -> Result<(), String> {
     match key {
         egui::Key::Enter => {
-            if delete_selection_if_any(state)? {
+            if delete_selection_if_any(state, now)? {
                 *mutated = true;
             }
             state.session.split_paragraph(&mut state.cursor).map_err(|e| e.to_string())?;
+            let hint = state.session.take_last_edit_hint();
+            state.record_edit_hint(hint, now);
             state.note_caret_moved(now);
             *mutated = true;
         }
         egui::Key::Backspace => {
-            if !delete_selection_if_any(state)? {
+            if !delete_selection_if_any(state, now)? {
                 state.session.delete_backward(&mut state.cursor).map_err(|e| e.to_string())?;
+                let hint = state.session.take_last_edit_hint();
+                state.record_edit_hint(hint, now);
             }
             state.note_caret_moved(now);
             *mutated = true;
         }
         egui::Key::Delete => {
-            if !delete_selection_if_any(state)? {
+            if !delete_selection_if_any(state, now)? {
                 state.session.delete_forward(&mut state.cursor).map_err(|e| e.to_string())?;
+                let hint = state.session.take_last_edit_hint();
+                state.record_edit_hint(hint, now);
             }
             state.note_caret_moved(now);
             *mutated = true;
         }
         egui::Key::Tab => {
-            if delete_selection_if_any(state)? {
+            if delete_selection_if_any(state, now)? {
                 *mutated = true;
             }
             if state.session.insert_text(&mut state.cursor, "\t").is_err() {
                 state.session.insert_text(&mut state.cursor, "    ").map_err(|e| e.to_string())?;
             }
+            let hint = state.session.take_last_edit_hint();
+            state.record_edit_hint(hint, now);
             state.note_caret_moved(now);
             *mutated = true;
         }
@@ -1181,6 +1431,7 @@ fn apply_key_event(state: &mut HwpEditorState, key: egui::Key, shift: bool, now:
 
 fn move_cursor_key(state: &mut HwpEditorState, key: egui::Key, shift: bool, now: f64) {
     state.session.break_undo_group();
+    state.flush_deferred_if_needed(now);
     if shift {
         if state.anchor.is_none() {
             state.anchor = Some(state.cursor.clone());
@@ -1322,11 +1573,15 @@ impl WordApp {
     }
 
     fn hwp_undo_redo(&mut self, doc_id: u64, undo: bool) -> Result<Value, String> {
+        let now = self.ctx.as_ref().map_or(0.0, |c| c.input(|i| i.time));
         let Some(state) = self.hwp_sessions.get_mut(&doc_id) else {
             return Ok(json!({"changed": false}));
         };
+        state.flush_deferred_if_needed(now);
         let changed = if undo { state.session.undo(&mut state.cursor) } else { state.session.redo(&mut state.cursor) };
         if changed {
+            let hint = state.session.take_last_edit_hint();
+            state.record_edit_hint(hint, now);
             state.clear_selection();
             self.session.dirty = state.session.is_dirty();
         }
@@ -1349,6 +1604,7 @@ impl WordApp {
     }
 
     fn hwp_cut_command(&mut self, doc_id: u64) -> Result<Value, String> {
+        let now = self.ctx.as_ref().map_or(0.0, |c| c.input(|i| i.time));
         let Some(state) = self.hwp_sessions.get_mut(&doc_id) else {
             return Ok(json!({"text": ""}));
         };
@@ -1357,7 +1613,7 @@ impl WordApp {
         };
         let text = state.session.get_text_in_current_para(&state.cursor, s, e).unwrap_or_default();
         state.session.break_undo_group();
-        let _ = delete_selection_if_any(state)?;
+        let _ = delete_selection_if_any(state, now)?;
         self.session.dirty = state.session.is_dirty();
         let val = json!({"text": text});
         if let Some(ctx) = self.ctx.clone() {
@@ -1370,6 +1626,7 @@ impl WordApp {
     }
 
     fn hwp_paste_command(&mut self, doc_id: u64, params: &Value) -> Result<Value, String> {
+        let now = self.ctx.as_ref().map_or(0.0, |c| c.input(|i| i.time));
         let text = params.get("text").and_then(Value::as_str).unwrap_or("");
         if text.is_empty() {
             return Ok(json!({"pasted": false}));
@@ -1378,8 +1635,12 @@ impl WordApp {
             return Ok(json!({"pasted": false}));
         };
         state.session.break_undo_group();
-        let deleted = delete_selection_if_any(state)?;
+        let deleted = delete_selection_if_any(state, now)?;
         let res = state.session.insert_text(&mut state.cursor, text).map_err(|e| e.to_string());
+        if res.is_ok() {
+            let hint = state.session.take_last_edit_hint();
+            state.record_edit_hint(hint, now);
+        }
         if deleted || res.is_ok() {
             self.session.dirty = state.session.is_dirty();
         }
@@ -1414,11 +1675,13 @@ impl WordApp {
     }
 
     fn write_hwp_to_path(&mut self, doc_id: u64, path: &Path) -> Result<Value, String> {
+        let now = self.ctx.as_ref().map_or(0.0, |c| c.input(|i| i.time));
         let target_fmt = HwpFormat::from_path(path);
         let bytes = {
-            let Some(state) = self.hwp_sessions.get(&doc_id) else {
+            let Some(state) = self.hwp_sessions.get_mut(&doc_id) else {
                 return Err("No active HWP document".into());
             };
+            state.flush_deferred_if_needed(now);
             state.session.export_bytes(target_fmt).map_err(|e| e.to_string())?
         };
         safe_write_path(path, &bytes).map_err(|e| format!("Failed to save {e}"))?;
@@ -1443,10 +1706,12 @@ impl WordApp {
     }
 
     fn write_hwp_pdf_to_path(&mut self, doc_id: u64, path: &Path) -> Result<Value, String> {
+        let now = self.ctx.as_ref().map_or(0.0, |c| c.input(|i| i.time));
         let pdf = {
-            let Some(state) = self.hwp_sessions.get(&doc_id) else {
+            let Some(state) = self.hwp_sessions.get_mut(&doc_id) else {
                 return Err("No active HWP document".into());
             };
+            state.flush_deferred_if_needed(now);
             state.session.export_pdf().map_err(|e| e.to_string())?
         };
         safe_write_path(path, &pdf).map_err(|e| format!("Failed to export PDF {e}"))?;
@@ -1672,7 +1937,7 @@ mod tests {
             state.cursor = HwpCursor { section_idx: 999, para_idx: 0, char_offset: 3, cell: None };
             state.anchor = Some(HwpCursor { section_idx: 999, para_idx: 0, char_offset: 0, cell: None });
 
-            assert!(delete_selection_if_any(state).is_err());
+            assert!(delete_selection_if_any(state, 0.0).is_err());
             assert_eq!(state.selected_range(), Some((0, 3)), "selection must remain intact on delete error");
             assert_eq!(state.cursor.char_offset, 3, "cursor must remain intact on delete error");
 
@@ -1725,22 +1990,17 @@ mod tests {
         assert_eq!(initial.revision, rev1);
         assert!(state.in_flight.is_empty());
 
-        // Insert and undo advances revision while restoring identical SVG: cache entry is reused without re-rasterizing.
-        let mut cur = HwpCursor::default();
-        state.session.insert_text(&mut cur, "temp").unwrap();
-        assert!(state.session.undo(&mut cur));
-        let rev_after_undo = state.session.revision();
-        assert!(rev_after_undo > rev1);
-
+        // Repeat request at the same revision/scale hits cached texture without queuing a worker job.
         assert!(state.ensure_page_texture(&ctx, 0, 1.0, 100, 2.0).is_some());
-        assert_eq!(state.page_textures.get(&0).unwrap().revision, rev_after_undo);
-        assert!(state.in_flight.is_empty(), "unchanged SVG must reuse texture without queuing raster job");
+        assert_eq!(state.page_textures.get(&0).unwrap().revision, rev1);
+        assert!(state.in_flight.is_empty(), "unchanged revision must reuse texture without queuing raster job");
 
-        // Editing text changes SVG hash: stale texture is kept immediately while new revision rasterizes asynchronously.
+        // Editing text advances revision: stale texture is kept immediately while new revision rasterizes asynchronously.
+        let mut cur = HwpCursor::default();
         state.session.insert_text(&mut cur, "changed").unwrap();
         let rev_edited = state.session.revision();
         assert!(state.ensure_page_texture(&ctx, 0, 1.0, 100, 3.0).is_some(), "stale texture remains visible while re-rendering");
-        assert_eq!(state.in_flight.get(&0).map(|&(r, s, _)| (r, s)), Some((rev_edited, 100)));
+        assert_eq!(state.in_flight.get(&0).copied(), Some((rev_edited, 100)));
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while state.page_textures.get(&0).is_some_and(|e| e.revision != rev_edited) && std::time::Instant::now() < deadline {
@@ -1755,16 +2015,26 @@ mod tests {
 
     #[test]
     fn page_raster_worker_drop_cancels_pending_and_joins_thread() {
-        let mut q = RasterQueue::default();
-        let minimal_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"#;
-        q.enqueue(RasterJob { page_index: 0, scale: 1.0, scale_key: 100, revision: 1, svg_hash: 1, svg: minimal_svg.into() });
-        q.enqueue(RasterJob { page_index: 0, scale: 1.0, scale_key: 100, revision: 2, svg_hash: 2, svg: minimal_svg.into() });
-        assert_eq!(q.pending.len(), 1, "same-page jobs must coalesce to the latest revision");
-        assert_eq!(q.pending[0].revision, 2);
+        let bytes = std::fs::read(hwp_fixture_path("blank2010.hwp")).unwrap();
+        let session = HwpSession::open(&bytes, None, Some(HwpFormat::Hwp)).unwrap();
+        let tree = session.build_page_layer_tree(0).unwrap();
 
-        let worker = PageRasterWorker::spawn(egui::Context::default()).unwrap();
+        let mut q = RasterQueue::default();
+        q.enqueue(RasterJob { page_index: 0, scale: 1.0, scale_key: 100, revision: 1, kind: RasterJobKind::FullPage, tree: Arc::clone(&tree) });
+        q.enqueue(RasterJob {
+            page_index: 0,
+            scale: 1.0,
+            scale_key: 100,
+            revision: 2,
+            kind: RasterJobKind::PartialBand { y_min: 0.0, y_max: 60.0 },
+            tree: Arc::clone(&tree),
+        });
+        assert_eq!(q.pending.len(), 1, "pending FullPage job must not be downgraded to PartialBand");
+        assert_eq!(q.pending[0].revision, 1);
+
+        let worker = PageRasterWorker::spawn(egui::Context::default(), session.embedded_font_data()).unwrap();
         let shared = Arc::clone(&worker.shared);
-        worker.submit(RasterJob { page_index: 0, scale: 1.0, scale_key: 100, revision: 1, svg_hash: 1, svg: minimal_svg.into() });
+        worker.submit(RasterJob { page_index: 0, scale: 1.0, scale_key: 100, revision: 1, kind: RasterJobKind::FullPage, tree });
         drop(worker);
 
         assert_eq!(Arc::strong_count(&shared), 1, "worker thread must exit and be joined before Drop returns");
