@@ -110,6 +110,11 @@ pub(super) fn show(ui: &mut Ui, app: &mut WordApp) {
                     .thumb(ThumbAspect::new(wide, high), move |cx, rect| thumbs::paint(cx, rect, store, source, &thumb))
             });
             for id in activated(out.response.events) {
+                #[cfg(not(target_arch = "wasm32"))]
+                if id == "hwp" {
+                    app.new_hwp_document();
+                    continue;
+                }
                 let _ = app.run("file.new", json!({"template": id}));
                 app.ui.backstage = false;
                 app.canvas.focus_page_after_pass();

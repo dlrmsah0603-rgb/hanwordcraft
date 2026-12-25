@@ -13,6 +13,8 @@
 - **`rhwp_original` 커스텀 패치 및 `prettyplease` 고정**: `hanwordcraft`가 사용하는 `rhwp_original`에는 데스크톱 SVG 고속 경로·수직 dirty-band 컬링·`SkiaLayerRenderer` `patch_culling` 및 `render_patch_pixels` 공개 변경과 선택 영역 사각형 조회 API(`get_selection_rects_native`, `get_selection_rects_in_cell_by_path_native`) `pub` 공개 변경이 포함되어 있으며, `bindgen 0.73.2`의 `syn` 충돌 회피를 위해 `Cargo.lock`에 `prettyplease 0.2.37`이 고정되어 있습니다.
 
 ## 완료된 항목
+- [x] **HWP 네이티브 그림 선택·리사이즈·이동·삭제**: 렌더 트리(`build_page_render_tree`) 기반 그림 hit-test(본문 및 표 셀/글상자 지원, 최상단 우선), 선택 테두리·8방향 리사이즈 핸들(모서리 비율 유지/`Shift` 해제, 최소 16px), 부동 그림 드래그 이동, `Delete`/`Backspace` 삭제·`Escape` 선택 해제(`EventFilter` 포커스 락 적용 및 `window_cancel` 폴백), 우클릭 메뉴·툴바 `Delete Picture` 버튼 및 Undo/Redo 지원
+- [x] **New / Home 화면 HWP 새 문서 타일 추가**: `File › New` 및 `File › Home`의 `Blank document` 옆에 `HWP` 타일을 추가해 클릭 시 `HwpSession::new_blank(HwpFormat::Hwp)`로 빈 네이티브 HWP 문서를 바로 생성 (`not(wasm32)`)
 - [x] **HWP 네이티브 고급 편집 UI 확장**: 표 행/열 추가·삭제(중첩 표 지원·마지막 행/열 삭제 방지·우클릭/툴바 메뉴·`table.*` 명령 연동), 그림 삽입(PNG/JPEG/GIF/BMP 헤더 크기 파싱·가용 폭 맞춤 축소·본문/셀 문단 고정 분기·`insert.picture` 라우팅), 찾기/바꾸기(`Ctrl+F`/`Ctrl+H` 기존 다이얼로그 재사용·본문+1단 표 셀 검색 및 단일/전체 치환·미지원 옵션 거부 안내·자동 스크롤), 다중 문단/동일 셀 선택(다중 페이지 드래그·`Shift+키`·`Ctrl+A`·하이라이트·복사/잘라내기/삭제/덮어쓰기/글자 서식 일괄 적용) 구현
 - [x] **HanWordCraft 전체 리브랜딩**: About 화면(`HanWordCraft`/`HanWordCraft Nightly` 이름·설명·버전·저장소/이슈 링크·WordCraft/`rhwp` 출처 표기, 기존 Contributors/Models/Language data 탭 유지), OS 창 제목(`os_window::name_for`, 설정 호환성 위해 `APP_ID` 유지), Backstage 문구 정리 및 업스트림 ArtCraft Discord 링크 숨김, HWP 툴바 `Standard Editor` 표기 정리
 - [x] **`F`/`Shift+F` 오작동 전체화면 진입 버그 수정**: `command_board.rs` `with_word_chords`에서 프레임워크 기본 `ScreenModeCommands::Cycle`/`CycleBack`(`F`/`Shift+F`) 단축키를 제거하고 `F11`(`view.fullScreen`)만 유지 (회귀 테스트 추가)

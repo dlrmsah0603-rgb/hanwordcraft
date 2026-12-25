@@ -56,6 +56,11 @@ fn run_actions(app: &mut WordApp, actions: Vec<StartAction>) {
                 let _ = app.run("ui.recentClear", json!({}));
             }
             StartAction::UseTemplate(id) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if id == "hwp" {
+                    app.new_hwp_document();
+                    continue;
+                }
                 let _ = app.run("file.new", json!({"template": id}));
                 app.ui.backstage = false;
                 app.canvas.focus_page_after_pass();

@@ -17,8 +17,9 @@ use craft::ui::display::Divider;
 use craft::ui::menu::{Menu, MenuItem};
 use egui::{Color32, ColorImage, Rect, Stroke, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2};
 use hanwordcraft_hwp::{
-    HwpCharProps, HwpCursor, HwpCursorRect, HwpEditHint, HwpFormat, HwpPageLayerTree, HwpParaProps, HwpSelectionRect, HwpSession, HwpSkiaRasterizer,
-    HwpTableCellInfo, RenderedHwpBand, RenderedHwpPage, hwp_perf_enabled, is_hwp_path, log_hwp_perf, normalize_selection, sniff_image_extension,
+    HwpCharProps, HwpCursor, HwpCursorRect, HwpEditHint, HwpFormat, HwpPageLayerTree, HwpParaProps, HwpPictureHit, HwpSelectionRect, HwpSession,
+    HwpSkiaRasterizer, HwpTableCellInfo, RenderedHwpBand, RenderedHwpPage, hwp_perf_enabled, is_hwp_path, log_hwp_perf, normalize_selection,
+    sniff_image_extension,
 };
 use serde_json::{Value, json};
 
@@ -31,6 +32,32 @@ const PAGE_GAP_Y: f32 = 16.0;
 const PAGE_MARGIN_X: f32 = 24.0;
 const ADJACENT_PAGE_DEBOUNCE_SECS: f64 = 0.25;
 const DEFERRED_PAGINATION_FLUSH_SECS: f64 = 0.30;
+const PIC_HANDLE_SIZE_PT: f32 = 8.0;
+const PIC_HANDLE_HIT_PAD_PT: f32 = 4.0;
+const PIC_MIN_SIZE_PX: f32 = 16.0;
+const PIC_DRAG_THRESHOLD_PX: f32 = 2.0;
+const HU_PER_PX: f32 = 75.0;
+const HWP_CANVAS_FOCUS_FILTER: egui::EventFilter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PictureHandle {
+    Move,
+    Nw,
+    N,
+    Ne,
+    E,
+    Se,
+    S,
+    Sw,
+    W,
+}
+
+struct PictureDragState {
+    handle: PictureHandle,
+    start_pos: egui::Pos2,
+    origin_hit: HwpPictureHit,
+    preview_rect: Rect,
+}
 
 struct CachedPageTexture {
     texture: TextureHandle,
@@ -234,6 +261,8 @@ pub(crate) struct HwpEditorState {
     canvas_id: Option<egui::Id>,
     context_menu_open: bool,
     context_menu_at: Option<egui::Pos2>,
+    selected_picture: Option<(u64, HwpPictureHit)>,
+    picture_drag: Option<PictureDragState>,
 }
 
 impl HwpEditorState {
@@ -273,6 +302,8 @@ impl HwpEditorState {
             canvas_id: None,
             context_menu_open: false,
             context_menu_at: None,
+            selected_picture: None,
+            picture_drag: None,
         }
     }
 
@@ -311,6 +342,30 @@ impl HwpEditorState {
 
     fn clear_selection(&mut self) {
         self.anchor = None;
+    }
+
+    fn clear_picture_selection(&mut self) {
+        self.selected_picture = None;
+        self.picture_drag = None;
+    }
+
+    fn selected_picture_cached(&mut self) -> Option<HwpPictureHit> {
+        let (cached_rev, cached_hit) = self.selected_picture.as_ref()?.clone();
+        let rev = self.session.revision();
+        if cached_rev == rev {
+            return Some(cached_hit);
+        }
+        match self.session.picture_bounds(&cached_hit.target, Some(cached_hit.page_index)) {
+            Some(updated) => {
+                self.selected_picture = Some((rev, updated.clone()));
+                Some(updated)
+            }
+            None => {
+                self.selected_picture = None;
+                self.picture_drag = None;
+                None
+            }
+        }
     }
 
     fn cursor_rect_cached(&mut self) -> Option<HwpCursorRect> {
@@ -740,6 +795,7 @@ enum ToolbarAction {
     Undo,
     Redo,
     InsertPicture,
+    DeletePicture,
     Find,
     Replace,
     TableOp(&'static str),
@@ -786,6 +842,11 @@ fn draw_toolbar_controls(app: &mut WordApp, doc_id: u64, ui: &mut Ui) -> Toolbar
     ui.separator();
     if ui.button(tl!("Picture")).on_hover_text(tl!("Insert Picture…")).clicked() {
         action = ToolbarAction::InsertPicture;
+    }
+    if let Some(pic) = state.selected_picture_cached()
+        && ui.add_enabled(!pic.locked, egui::Button::new(tl!("Delete Picture"))).clicked()
+    {
+        action = ToolbarAction::DeletePicture;
     }
     if ui.button(tl!("Find")).on_hover_text(tl!("Find (Ctrl+F)")).clicked() {
         action = ToolbarAction::Find;
@@ -915,6 +976,10 @@ fn apply_toolbar_action(app: &mut WordApp, doc_id: u64, action: ToolbarAction, c
         ToolbarAction::InsertPicture => {
             let _ = app.run("insert.picture", json!({}));
         }
+        ToolbarAction::DeletePicture => {
+            delete_selected_picture_action(app, doc_id, ctx);
+            refocus_hwp_canvas(app, doc_id, ctx);
+        }
         ToolbarAction::Find => {
             let _ = app.run("edit.findReplace", json!({"tab": "find"}));
         }
@@ -962,7 +1027,7 @@ fn apply_toolbar_action(app: &mut WordApp, doc_id: u64, action: ToolbarAction, c
 
 fn refocus_hwp_canvas(app: &WordApp, doc_id: u64, ctx: &egui::Context) {
     if let Some(id) = app.hwp_sessions.get(&doc_id).and_then(|s| s.canvas_id) {
-        ctx.memory_mut(|m| m.request_focus(id));
+        ctx.memory_mut(|m| m.request_focus_with_filter(id, HWP_CANVAS_FOCUS_FILTER));
     }
 }
 
@@ -1051,6 +1116,20 @@ fn switch_to_wordcraft_editor(app: &mut WordApp, doc_id: u64) {
     }
 }
 
+/// Clear any active HWP picture selection/drag when window Escape/Cancel fires.
+pub(crate) fn clear_picture_selection_on_cancel(app: &mut WordApp, ctx: &egui::Context) -> bool {
+    let doc_id = app.session.document_id();
+    let Some(state) = app.hwp_sessions.get_mut(&doc_id) else {
+        return false;
+    };
+    if state.selected_picture.is_some() || state.picture_drag.is_some() {
+        state.clear_picture_selection();
+        ctx.request_repaint();
+        return true;
+    }
+    false
+}
+
 /// Interactive native HWP/HWPX page canvas inside `WordApp`.
 pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
     let full_rect = ui.available_rect_before_wrap();
@@ -1068,6 +1147,8 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
     let can_focus = !app.modal_open() && !app.ui.backstage;
     let mut active_page_rect: Option<Rect> = None;
     let mut secondary_click_pos: Option<egui::Pos2> = None;
+    let mut post_status_err: Option<String> = None;
+    let mut post_dirty_sync: Option<bool> = None;
 
     let focused_before_input = {
         let Some(state) = app.hwp_sessions.get_mut(&doc_id) else {
@@ -1075,10 +1156,13 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
         };
         state.canvas_id = Some(canvas_id);
         if can_focus && state.needs_initial_focus {
-            ui.memory_mut(|m| m.request_focus(canvas_id));
+            ui.memory_mut(|m| m.request_focus_with_filter(canvas_id, HWP_CANVAS_FOCUS_FILTER));
             state.needs_initial_focus = false;
         }
         let focused = can_focus && ui.memory(|m| m.focused() == Some(canvas_id));
+        if focused {
+            ui.memory_mut(|m| m.set_focus_lock_filter(canvas_id, HWP_CANVAS_FOCUS_FILTER));
+        }
         if focused && !state.canvas_focused {
             state.ime_context_generation = state.ime_context_generation.saturating_add(1);
         }
@@ -1118,6 +1202,7 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
         let page_count = state.session.page_count();
         let cursor_rect = state.cursor_rect_cached();
         let selection_rects = state.selection_rects_cached();
+        let mut selected_pic = state.selected_picture_cached();
         let mut dragged_cross_page = false;
         let pointer_latest = ctx.input(|i| i.pointer.latest_pos());
         let mut page_rects_for_drag: Vec<(u32, Rect)> = Vec::new();
@@ -1136,25 +1221,37 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
 
                 if ui.is_rect_visible(page_rect.expand(page_rect.height() * 0.25)) {
                     paint_hwp_page(ui, state, page_index, page_rect, render_scale, scale_key, now);
-                    if handle_page_pointer(&page_response, page_index, page_rect, state, &ctx, canvas_id, now) {
+                    if handle_page_pointer(&page_response, page_index, page_rect, state, &ctx, canvas_id, now, selected_pic.as_ref()) {
                         dragged_cross_page = true;
                     }
+                    selected_pic = state.selected_picture.as_ref().map(|(_, h)| h.clone());
                     if page_response.secondary_clicked() {
-                        ctx.memory_mut(|m| m.request_focus(canvas_id));
+                        ctx.memory_mut(|m| m.request_focus_with_filter(canvas_id, HWP_CANVAS_FOCUS_FILTER));
                         let pos = page_response.interact_pointer_pos().or_else(|| ctx.input(|i| i.pointer.interact_pos()));
-                        if state.selection_cursors().is_none()
-                            && let Some(p) = pos
-                        {
+                        if let Some(p) = pos {
                             state.flush_deferred_if_needed(now);
                             let lx = (p.x - page_rect.min.x) / state.zoom;
                             let ly = (p.y - page_rect.min.y) / state.zoom;
-                            if let Some((hit, _)) = state.session.hit_test(page_index, lx, ly) {
+                            if let Some(pic_hit) = state.session.hit_test_picture(page_index, lx, ly) {
                                 state.session.break_undo_group();
-                                state.cursor = hit;
                                 state.clear_selection();
-                                state.current_page = page_index;
                                 state.ime_preedit.clear();
-                                state.note_caret_moved(now);
+                                let rev = state.session.revision();
+                                state.selected_picture = Some((rev, pic_hit.clone()));
+                                state.picture_drag = None;
+                                state.current_page = page_index;
+                                selected_pic = Some(pic_hit);
+                            } else if state.selection_cursors().is_none() {
+                                state.clear_picture_selection();
+                                selected_pic = None;
+                                if let Some((hit, _)) = state.session.hit_test(page_index, lx, ly) {
+                                    state.session.break_undo_group();
+                                    state.cursor = hit;
+                                    state.clear_selection();
+                                    state.current_page = page_index;
+                                    state.ime_preedit.clear();
+                                    state.note_caret_moved(now);
+                                }
                             }
                         }
                         secondary_click_pos = pos;
@@ -1162,8 +1259,12 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
                 }
 
                 paint_selection_highlight(ui, state, &selection_rects, page_index, page_rect);
+                if let Some(ref pic) = selected_pic {
+                    paint_picture_selection(ui, state, pic, page_index, page_rect);
+                }
 
-                if let Some(cr) = cursor_rect
+                if selected_pic.is_none()
+                    && let Some(cr) = cursor_rect
                     && cr.page_index == page_index
                 {
                     active_page_rect = Some(page_rect);
@@ -1177,7 +1278,22 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
             }
         });
 
+        if state.picture_drag.is_some() && !ctx.input(|i| i.pointer.primary_down()) {
+            match commit_picture_drag(state, now) {
+                Ok(true) => {
+                    post_dirty_sync = Some(state.session.is_dirty());
+                    selected_pic = state.selected_picture.as_ref().map(|(_, h)| h.clone());
+                    ctx.request_repaint();
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    post_status_err = Some(err);
+                }
+            }
+        }
+
         if dragged_cross_page
+            && state.picture_drag.is_none()
             && let Some(pos) = pointer_latest
             && let Some((hit_page, hit_rect)) = page_rects_for_drag.iter().copied().find(|(_, r)| r.contains(pos))
         {
@@ -1198,12 +1314,22 @@ pub(crate) fn show_canvas(app: &mut WordApp, ui: &mut Ui) {
         }
         state.canvas_focused = focused;
 
-        if focused && let (Some(cr), Some(p_rect)) = (cursor_rect, active_page_rect) {
+        if focused
+            && selected_pic.is_none()
+            && let (Some(cr), Some(p_rect)) = (cursor_rect, active_page_rect)
+        {
             let caret_screen = caret_egui_rect(p_rect, cr, state.zoom);
             ctx.output_mut(|o| {
                 o.ime = Some(egui::output::IMEOutput::new(canvas_id, state.ime_context_generation, egui::IMEPurpose::Normal, p_rect, caret_screen));
             });
         }
+    }
+
+    if let Some(dirty) = post_dirty_sync {
+        app.session.dirty = dirty;
+    }
+    if let Some(err) = post_status_err {
+        app.status(err);
     }
 
     show_hwp_context_menu(app, doc_id, ui, &canvas_response, secondary_click_pos);
@@ -1222,7 +1348,15 @@ fn context_menu_row(ui: &mut Ui, label: &str, cmd_id: &'static str, enabled: boo
 
 fn show_hwp_context_menu(app: &mut WordApp, doc_id: u64, ui: &mut Ui, opener: &egui::Response, open_at: Option<egui::Pos2>) {
     let blocked = app.modal_open() || app.ui.backstage;
-    let (mut open, at, can_undo, can_redo, has_selection, table_info): (bool, egui::Pos2, bool, bool, bool, Option<HwpTableCellInfo>) = {
+    let (mut open, at, can_undo, can_redo, has_selection, table_info, selected_pic_locked): (
+        bool,
+        egui::Pos2,
+        bool,
+        bool,
+        bool,
+        Option<HwpTableCellInfo>,
+        Option<bool>,
+    ) = {
         let Some(state) = app.hwp_sessions.get_mut(&doc_id) else {
             return;
         };
@@ -1237,12 +1371,20 @@ fn show_hwp_context_menu(app: &mut WordApp, doc_id: u64, ui: &mut Ui, opener: &e
         }
         let at = state.context_menu_at.unwrap_or_else(|| opener.rect.left_top());
         let info = state.session.table_cell_info(&state.cursor);
-        (state.context_menu_open, at, state.session.can_undo(), state.session.can_redo(), state.selection_cursors().is_some(), info)
+        let pic_locked = state.selected_picture_cached().map(|h| h.locked);
+        (state.context_menu_open, at, state.session.can_undo(), state.session.can_redo(), state.selection_cursors().is_some(), info, pic_locked)
     };
 
     let mut picked: Option<&'static str> = None;
+    let mut delete_pic_picked = false;
     let menu = Menu::new(tl!("Context Menu").to_string()).opened_by(opener, Trigger::Manual).anchor(Anchor::Point(at)).open(Bind::bound(&mut open));
     let _ = menu.show(ui, |ui, _cx| {
+        if let Some(locked) = selected_pic_locked {
+            if MenuItem::new(tl!("Delete Picture").to_string()).enabled(!locked).shortcut("Del").show(ui).ran {
+                delete_pic_picked = true;
+            }
+            let _ = Divider::horizontal().show(ui);
+        }
         context_menu_row(ui, "Undo", "edit.undo", can_undo, &mut picked);
         context_menu_row(ui, "Redo", "edit.redo", can_redo, &mut picked);
         let _ = Divider::horizontal().show(ui);
@@ -1279,6 +1421,17 @@ fn show_hwp_context_menu(app: &mut WordApp, doc_id: u64, ui: &mut Ui, opener: &e
         }
     }
 
+    if delete_pic_picked {
+        if let Some(state) = app.hwp_sessions.get_mut(&doc_id) {
+            state.context_menu_open = false;
+            state.context_menu_at = None;
+        }
+        delete_selected_picture_action(app, doc_id, ui.ctx());
+        refocus_hwp_canvas(app, doc_id, ui.ctx());
+        ui.ctx().request_repaint();
+        return;
+    }
+
     if let Some(cmd) = picked {
         if let Some(state) = app.hwp_sessions.get_mut(&doc_id) {
             state.context_menu_open = false;
@@ -1312,6 +1465,194 @@ fn paint_hwp_page(ui: &Ui, state: &mut HwpEditorState, page_index: u32, page_rec
     ui.painter().rect_stroke(page_rect, 0.0, Stroke::new(1.0, Color32::from_gray(205)), egui::StrokeKind::Outside);
 }
 
+fn picture_screen_rect(page_rect: Rect, zoom: f32, x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect::from_min_size(pos2(page_rect.min.x + x * zoom, page_rect.min.y + y * zoom), vec2(w * zoom, h * zoom))
+}
+
+fn picture_handle_points(rect: Rect) -> [(PictureHandle, egui::Pos2); 8] {
+    let cx = rect.center().x;
+    let cy = rect.center().y;
+    [
+        (PictureHandle::Nw, rect.left_top()),
+        (PictureHandle::N, pos2(cx, rect.min.y)),
+        (PictureHandle::Ne, rect.right_top()),
+        (PictureHandle::E, pos2(rect.max.x, cy)),
+        (PictureHandle::Se, rect.right_bottom()),
+        (PictureHandle::S, pos2(cx, rect.max.y)),
+        (PictureHandle::Sw, rect.left_bottom()),
+        (PictureHandle::W, pos2(rect.min.x, cy)),
+    ]
+}
+
+fn hit_test_picture_handle(rect: Rect, pos: egui::Pos2) -> Option<PictureHandle> {
+    let half = PIC_HANDLE_SIZE_PT * 0.5 + PIC_HANDLE_HIT_PAD_PT;
+    for (handle, pt) in picture_handle_points(rect) {
+        if (pos.x - pt.x).abs() <= half && (pos.y - pt.y).abs() <= half {
+            return Some(handle);
+        }
+    }
+    None
+}
+
+fn handle_cursor_icon(handle: PictureHandle) -> egui::CursorIcon {
+    match handle {
+        PictureHandle::Move => egui::CursorIcon::Grab,
+        PictureHandle::Nw | PictureHandle::Se => egui::CursorIcon::ResizeNwSe,
+        PictureHandle::Ne | PictureHandle::Sw => egui::CursorIcon::ResizeNeSw,
+        PictureHandle::N | PictureHandle::S => egui::CursorIcon::ResizeVertical,
+        PictureHandle::E | PictureHandle::W => egui::CursorIcon::ResizeHorizontal,
+    }
+}
+
+fn compute_drag_preview(origin: &HwpPictureHit, handle: PictureHandle, delta_px: Vec2, keep_aspect: bool) -> Rect {
+    let (ox, oy, ow, oh) = (origin.x, origin.y, origin.width.max(1.0), origin.height.max(1.0));
+    if handle == PictureHandle::Move {
+        return Rect::from_min_size(pos2(ox + delta_px.x, oy + delta_px.y), vec2(ow, oh));
+    }
+    let mut left = ox;
+    let mut right = ox + ow;
+    let mut top = oy;
+    let mut bottom = oy + oh;
+    let moves_left = matches!(handle, PictureHandle::Nw | PictureHandle::W | PictureHandle::Sw);
+    let moves_right = matches!(handle, PictureHandle::Ne | PictureHandle::E | PictureHandle::Se);
+    let moves_top = matches!(handle, PictureHandle::Nw | PictureHandle::N | PictureHandle::Ne);
+    let moves_bottom = matches!(handle, PictureHandle::Sw | PictureHandle::S | PictureHandle::Se);
+
+    if moves_left {
+        left = (ox + delta_px.x).min(right - PIC_MIN_SIZE_PX);
+    }
+    if moves_right {
+        right = (ox + ow + delta_px.x).max(left + PIC_MIN_SIZE_PX);
+    }
+    if moves_top {
+        top = (oy + delta_px.y).min(bottom - PIC_MIN_SIZE_PX);
+    }
+    if moves_bottom {
+        bottom = (oy + oh + delta_px.y).max(top + PIC_MIN_SIZE_PX);
+    }
+
+    let is_corner = (moves_left || moves_right) && (moves_top || moves_bottom);
+    if is_corner && keep_aspect {
+        let sx = (right - left) / ow;
+        let sy = (bottom - top) / oh;
+        let min_scale = (PIC_MIN_SIZE_PX / ow).max(PIC_MIN_SIZE_PX / oh);
+        let scale = if (sx - 1.0).abs() >= (sy - 1.0).abs() { sx } else { sy }.max(min_scale);
+        let nw = ow * scale;
+        let nh = oh * scale;
+        if moves_left {
+            left = right - nw;
+        } else {
+            right = left + nw;
+        }
+        if moves_top {
+            top = bottom - nh;
+        } else {
+            bottom = top + nh;
+        }
+    }
+    Rect::from_min_max(pos2(left, top), pos2(right, bottom))
+}
+
+fn commit_picture_drag(state: &mut HwpEditorState, now: f64) -> Result<bool, String> {
+    let Some(drag) = state.picture_drag.take() else {
+        return Ok(false);
+    };
+    let origin = drag.origin_hit;
+    let preview = drag.preview_rect;
+    let moved_dx = preview.min.x - origin.x;
+    let moved_dy = preview.min.y - origin.y;
+    let dw = preview.width() - origin.width;
+    let dh = preview.height() - origin.height;
+    let moved = moved_dx.abs() >= PIC_DRAG_THRESHOLD_PX || moved_dy.abs() >= PIC_DRAG_THRESHOLD_PX;
+    let resized = dw.abs() >= PIC_DRAG_THRESHOLD_PX || dh.abs() >= PIC_DRAG_THRESHOLD_PX;
+    if !moved && !resized {
+        return Ok(false);
+    }
+    let width_hu = (preview.width() * HU_PER_PX).round().max(100.0) as u32;
+    let height_hu = (preview.height() * HU_PER_PX).round().max(100.0) as u32;
+    let (horz_offset, vert_offset) = if !origin.treat_as_char && moved {
+        let dx_hu = (moved_dx * HU_PER_PX).round() as i32;
+        let dy_hu = (moved_dy * HU_PER_PX).round() as i32;
+        (Some(origin.horz_offset_hu.saturating_add(dx_hu)), Some(origin.vert_offset_hu.saturating_add(dy_hu)))
+    } else {
+        (None, None)
+    };
+    state
+        .session
+        .set_picture_geometry(&mut state.cursor, &origin.target, width_hu, height_hu, horz_offset, vert_offset)
+        .map_err(|e| e.to_string())?;
+    let hint = state.session.take_last_edit_hint();
+    state.record_edit_hint(hint, now);
+    let rev = state.session.revision();
+    match state.session.picture_bounds(&origin.target, Some(origin.page_index)) {
+        Some(updated) => state.selected_picture = Some((rev, updated)),
+        None => state.selected_picture = None,
+    }
+    Ok(true)
+}
+
+fn delete_selected_picture(state: &mut HwpEditorState, now: f64) -> Result<bool, String> {
+    let Some(pic) = state.selected_picture_cached() else {
+        return Ok(false);
+    };
+    if pic.locked {
+        return Err(tl!("Picture is locked and cannot be deleted.").to_string());
+    }
+    state.session.delete_picture(&mut state.cursor, &pic.target).map_err(|e| e.to_string())?;
+    let hint = state.session.take_last_edit_hint();
+    state.record_edit_hint(hint, now);
+    state.clear_picture_selection();
+    state.note_caret_moved(now);
+    Ok(true)
+}
+
+fn delete_selected_picture_action(app: &mut WordApp, doc_id: u64, ctx: &egui::Context) {
+    let now = ctx.input(|i| i.time);
+    let res = {
+        let Some(state) = app.hwp_sessions.get_mut(&doc_id) else {
+            return;
+        };
+        let res = delete_selected_picture(state, now);
+        if matches!(res, Ok(true)) {
+            app.session.dirty = state.session.is_dirty();
+        }
+        res
+    };
+    match res {
+        Ok(true) => ctx.request_repaint(),
+        Ok(false) => {}
+        Err(err) => app.status(err),
+    }
+}
+
+fn paint_picture_selection(ui: &Ui, state: &HwpEditorState, pic: &HwpPictureHit, page_index: u32, page_rect: Rect) {
+    if pic.page_index != page_index {
+        return;
+    }
+    let (x, y, w, h, dragging) = match &state.picture_drag {
+        Some(drag) if drag.origin_hit.target == pic.target => {
+            let r = drag.preview_rect;
+            (r.min.x, r.min.y, r.width(), r.height(), true)
+        }
+        _ => (pic.x, pic.y, pic.width, pic.height, false),
+    };
+    let rect = picture_screen_rect(page_rect, state.zoom, x, y, w, h);
+    let accent = ui.visuals().selection.stroke.color;
+    if dragging {
+        ui.painter().rect_filled(rect, 0.0, accent.gamma_multiply(0.10));
+    }
+    ui.painter().rect_stroke(rect, 0.0, Stroke::new(1.5, accent), egui::StrokeKind::Outside);
+    if !pic.locked && !pic.size_protect {
+        let half = vec2(PIC_HANDLE_SIZE_PT * 0.5, PIC_HANDLE_SIZE_PT * 0.5);
+        for (_, pt) in picture_handle_points(rect) {
+            let handle_rect = Rect::from_min_max(pt - half, pt + half);
+            ui.painter().rect_filled(handle_rect, 1.0, Color32::WHITE);
+            ui.painter().rect_stroke(handle_rect, 1.0, Stroke::new(1.2, accent), egui::StrokeKind::Middle);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_page_pointer(
     response: &egui::Response,
     page_index: u32,
@@ -1320,18 +1661,83 @@ fn handle_page_pointer(
     ctx: &egui::Context,
     canvas_id: egui::Id,
     now: f64,
+    selected_pic: Option<&HwpPictureHit>,
 ) -> bool {
-    if response.hovered() {
-        ctx.set_cursor_icon(egui::CursorIcon::Text);
+    if let Some(drag) = state.picture_drag.as_mut()
+        && drag.origin_hit.page_index == page_index
+        && (response.dragged() || ctx.input(|i| i.pointer.primary_down()))
+    {
+        ctx.set_cursor_icon(if drag.handle == PictureHandle::Move { egui::CursorIcon::Grabbing } else { handle_cursor_icon(drag.handle) });
+        if let Some(pos) = response.interact_pointer_pos().or_else(|| ctx.input(|i| i.pointer.latest_pos())) {
+            let delta_px = (pos - drag.start_pos) / state.zoom;
+            let keep_aspect = !ctx.input(|i| i.modifiers.shift);
+            drag.preview_rect = compute_drag_preview(&drag.origin_hit, drag.handle, delta_px, keep_aspect);
+            ctx.request_repaint();
+        }
+        return false;
     }
+
+    if response.hovered() {
+        let mut cursor_icon = egui::CursorIcon::Text;
+        if let (Some(pic), Some(hover_pos)) = (selected_pic, ctx.input(|i| i.pointer.hover_pos()))
+            && pic.page_index == page_index
+        {
+            let sel_rect = picture_screen_rect(page_rect, state.zoom, pic.x, pic.y, pic.width, pic.height);
+            if !pic.locked
+                && !pic.size_protect
+                && let Some(handle) = hit_test_picture_handle(sel_rect, hover_pos)
+            {
+                cursor_icon = handle_cursor_icon(handle);
+            } else if sel_rect.contains(hover_pos) {
+                cursor_icon = if !pic.locked && !pic.treat_as_char { egui::CursorIcon::Grab } else { egui::CursorIcon::Default };
+            }
+        }
+        ctx.set_cursor_icon(cursor_icon);
+    }
+
     let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
     let pressed = response.clicked() || response.drag_started() || (response.is_pointer_button_down_on() && primary_pressed);
     if pressed {
-        ctx.memory_mut(|m| m.request_focus(canvas_id));
+        ctx.memory_mut(|m| m.request_focus_with_filter(canvas_id, HWP_CANVAS_FOCUS_FILTER));
         if let Some(pos) = response.interact_pointer_pos().or_else(|| ctx.input(|i| i.pointer.interact_pos())) {
             state.flush_deferred_if_needed(now);
+            if let Some(pic) = selected_pic
+                && pic.page_index == page_index
+                && !pic.locked
+                && !pic.size_protect
+            {
+                let sel_rect = picture_screen_rect(page_rect, state.zoom, pic.x, pic.y, pic.width, pic.height);
+                if let Some(handle) = hit_test_picture_handle(sel_rect, pos) {
+                    state.picture_drag = Some(PictureDragState {
+                        handle,
+                        start_pos: pos,
+                        origin_hit: pic.clone(),
+                        preview_rect: Rect::from_min_size(pos2(pic.x, pic.y), vec2(pic.width, pic.height)),
+                    });
+                    ctx.request_repaint();
+                    return false;
+                }
+            }
             let lx = (pos.x - page_rect.min.x) / state.zoom;
             let ly = (pos.y - page_rect.min.y) / state.zoom;
+            if let Some(pic_hit) = state.session.hit_test_picture(page_index, lx, ly) {
+                state.session.break_undo_group();
+                state.clear_selection();
+                state.ime_preedit.clear();
+                let rev = state.session.revision();
+                let can_move = !pic_hit.locked && !pic_hit.treat_as_char;
+                state.selected_picture = Some((rev, pic_hit.clone()));
+                state.picture_drag = can_move.then(|| PictureDragState {
+                    handle: PictureHandle::Move,
+                    start_pos: pos,
+                    origin_hit: pic_hit.clone(),
+                    preview_rect: Rect::from_min_size(pos2(pic_hit.x, pic_hit.y), vec2(pic_hit.width, pic_hit.height)),
+                });
+                state.current_page = page_index;
+                ctx.request_repaint();
+                return false;
+            }
+            state.clear_picture_selection();
             if let Some((hit, _)) = state.session.hit_test(page_index, lx, ly) {
                 state.session.break_undo_group();
                 state.cursor = hit.clone();
@@ -1343,8 +1749,8 @@ fn handle_page_pointer(
         }
         return false;
     }
-    if response.dragged() {
-        ctx.memory_mut(|m| m.request_focus(canvas_id));
+    if response.dragged() && state.picture_drag.is_none() {
+        ctx.memory_mut(|m| m.request_focus_with_filter(canvas_id, HWP_CANVAS_FOCUS_FILTER));
         if let Some(pos) = response.interact_pointer_pos() {
             if page_rect.contains(pos) {
                 let lx = (pos.x - page_rect.min.x) / state.zoom;
@@ -1428,6 +1834,7 @@ fn handle_canvas_events(app: &mut WordApp, doc_id: u64, ctx: &egui::Context) {
                 }
                 egui::Event::Text(text) => {
                     if !text.is_empty() && !text.chars().all(char::is_control) {
+                        state.clear_picture_selection();
                         match delete_selection_if_any(state, now) {
                             Ok(deleted) => {
                                 if deleted {
@@ -1487,6 +1894,7 @@ fn apply_ime_event(state: &mut HwpEditorState, ime_ev: egui::ImeEvent, now: f64,
         egui::ImeEvent::Commit(text) => {
             state.ime_preedit.clear();
             if !text.is_empty() {
+                state.clear_picture_selection();
                 if delete_selection_if_any(state, now)? {
                     *mutated = true;
                 }
@@ -1504,7 +1912,13 @@ fn apply_ime_event(state: &mut HwpEditorState, ime_ev: egui::ImeEvent, now: f64,
 
 fn apply_key_event(state: &mut HwpEditorState, key: egui::Key, shift: bool, now: f64, mutated: &mut bool) -> Result<(), String> {
     match key {
+        egui::Key::Escape => {
+            if state.selected_picture.is_some() || state.picture_drag.is_some() {
+                state.clear_picture_selection();
+            }
+        }
         egui::Key::Enter => {
+            state.clear_picture_selection();
             if delete_selection_if_any(state, now)? {
                 *mutated = true;
             }
@@ -1515,6 +1929,12 @@ fn apply_key_event(state: &mut HwpEditorState, key: egui::Key, shift: bool, now:
             *mutated = true;
         }
         egui::Key::Backspace => {
+            if state.selected_picture.is_some() {
+                if delete_selected_picture(state, now)? {
+                    *mutated = true;
+                }
+                return Ok(());
+            }
             if !delete_selection_if_any(state, now)? {
                 state.session.delete_backward(&mut state.cursor).map_err(|e| e.to_string())?;
                 let hint = state.session.take_last_edit_hint();
@@ -1524,6 +1944,12 @@ fn apply_key_event(state: &mut HwpEditorState, key: egui::Key, shift: bool, now:
             *mutated = true;
         }
         egui::Key::Delete => {
+            if state.selected_picture.is_some() {
+                if delete_selected_picture(state, now)? {
+                    *mutated = true;
+                }
+                return Ok(());
+            }
             if !delete_selection_if_any(state, now)? {
                 state.session.delete_forward(&mut state.cursor).map_err(|e| e.to_string())?;
                 let hint = state.session.take_last_edit_hint();
@@ -1533,6 +1959,7 @@ fn apply_key_event(state: &mut HwpEditorState, key: egui::Key, shift: bool, now:
             *mutated = true;
         }
         egui::Key::Tab => {
+            state.clear_picture_selection();
             if delete_selection_if_any(state, now)? {
                 *mutated = true;
             }
@@ -1545,6 +1972,7 @@ fn apply_key_event(state: &mut HwpEditorState, key: egui::Key, shift: bool, now:
             *mutated = true;
         }
         egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::Home | egui::Key::End => {
+            state.clear_picture_selection();
             move_cursor_key(state, key, shift, now);
         }
         _ => {}
@@ -1607,6 +2035,27 @@ impl WordApp {
         let total = s.session.page_count() as usize;
         let cur = (s.current_page as usize + 1).min(total.max(1));
         Some((cur, total))
+    }
+
+    /// Create a new blank native HWP document and close the Backstage file page.
+    pub(crate) fn new_hwp_document(&mut self) {
+        let res = self.run("file.new", json!({"template": "blank"}));
+        let Ok(val) = res else {
+            return;
+        };
+        if val.get("pending").is_some() {
+            return;
+        }
+        let doc_id = self.session.document_id();
+        match HwpSession::new_blank(HwpFormat::Hwp) {
+            Ok(hwp_session) => {
+                self.hwp_sessions.insert(doc_id, HwpEditorState::new(hwp_session));
+                self.session.dirty = false;
+                self.session.path = None;
+                self.ui.backstage = false;
+            }
+            Err(e) => self.status(e.to_string()),
+        }
     }
 
     /// Attach or detach `HwpEditorState` immediately after `file.open` succeeds.
@@ -1803,6 +2252,7 @@ impl WordApp {
         let Some(state) = self.hwp_sessions.get_mut(&doc_id) else {
             return Ok(json!({"selected": false}));
         };
+        state.clear_picture_selection();
         let Some((start, end)) = state.session.select_all_range(&state.cursor) else {
             state.clear_selection();
             return Ok(json!({"selected": false}));
@@ -1831,6 +2281,7 @@ impl WordApp {
         let hint = state.session.take_last_edit_hint();
         state.record_edit_hint(hint, now);
         state.clear_selection();
+        state.clear_picture_selection();
         state.note_caret_moved(now);
         self.session.dirty = state.session.is_dirty();
         if let Some(ctx) = &self.ctx {
@@ -1922,6 +2373,7 @@ impl WordApp {
         };
         state.anchor = Some(hit.start);
         state.cursor = hit.end;
+        state.clear_picture_selection();
         state.pending_scroll_to_caret = true;
         state.note_caret_moved(now);
         if let Some(ctx) = &self.ctx {
@@ -1967,6 +2419,7 @@ impl WordApp {
             let sel = json!({"start": hit.start.char_offset, "end": hit.end.char_offset});
             state.anchor = Some(hit.start);
             state.cursor = hit.end;
+            state.clear_picture_selection();
             state.pending_scroll_to_caret = true;
             state.note_caret_moved(now);
             (hit.total_matches, sel)
@@ -1997,6 +2450,7 @@ impl WordApp {
         let hint = state.session.take_last_edit_hint();
         state.record_edit_hint(hint, now);
         state.clear_selection();
+        state.clear_picture_selection();
         if count > 0 {
             self.session.dirty = state.session.is_dirty();
         }
@@ -2032,6 +2486,7 @@ impl WordApp {
         state.flush_deferred_if_needed(now);
         state.current_page = target;
         state.clear_selection();
+        state.clear_picture_selection();
         if let Some((hit, _)) = state.session.hit_test(target, 40.0, 40.0) {
             state.cursor = hit;
         }
@@ -2693,5 +3148,92 @@ mod tests {
             state.session.table_cell_info(&state.cursor).unwrap()
         };
         assert_eq!(after_del.row_count, initial.row_count);
+    }
+
+    #[test]
+    fn hwp_picture_click_selects_and_delete_key_removes_picture() {
+        let (mut app, doc_id) = open_hwp_app("blank2010.hwp");
+        let mut png = Vec::from([0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R']);
+        png.extend_from_slice(&160u32.to_be_bytes());
+        png.extend_from_slice(&80u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]);
+        let dir = TempDir::new("pic-select");
+        let pic_path = dir.0.join("sample.png");
+        std::fs::write(&pic_path, &png).unwrap();
+        app.run("insert.picture", json!({"path": pic_path.to_string_lossy()})).unwrap();
+
+        let pic_hit = {
+            let state = app.hwp_sessions.get(&doc_id).unwrap();
+            let mut found = None;
+            'outer: for y in (40..1080).step_by(20) {
+                for x in (40..760).step_by(20) {
+                    if let Some(hit) = state.session.hit_test_picture(0, x as f32, y as f32) {
+                        found = Some(hit);
+                        break 'outer;
+                    }
+                }
+            }
+            found.expect("inserted picture must be hit-testable")
+        };
+
+        // Verify corner drag preview preserves aspect ratio by default and enforces minimum size.
+        let preview = compute_drag_preview(&pic_hit, PictureHandle::Se, vec2(-80.0, -10.0), true);
+        let orig_ratio = pic_hit.width / pic_hit.height;
+        assert!((preview.width() / preview.height() - orig_ratio).abs() < 0.05, "corner drag keeps aspect ratio");
+        let tiny = compute_drag_preview(&pic_hit, PictureHandle::Se, vec2(-500.0, -500.0), true);
+        assert!(tiny.width() >= PIC_MIN_SIZE_PX && tiny.height() >= PIC_MIN_SIZE_PX, "min size clamped");
+
+        {
+            let state = app.hwp_sessions.get_mut(&doc_id).unwrap();
+            let rev = state.session.revision();
+            state.selected_picture = Some((rev, pic_hit.clone()));
+            state.clear_selection();
+        }
+
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_ui_state(
+            |ui, app: &mut WordApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        crate::test_harness::frames(&mut h, 2);
+        assert!(
+            h.state().hwp_sessions.get(&doc_id).is_some_and(|s| s.canvas_focused && s.selected_picture.is_some()),
+            "picture selection persists across frames with canvas focus"
+        );
+
+        // Escape clears picture selection without deleting.
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        crate::test_harness::frames(&mut h, 1);
+        {
+            let state = h.state_mut().hwp_sessions.get_mut(&doc_id).unwrap();
+            assert!(state.selected_picture.is_none(), "Escape must clear picture selection");
+            assert!(state.session.picture_bounds(&pic_hit.target, Some(0)).is_some(), "Escape must not delete picture");
+            let rev = state.session.revision();
+            state.selected_picture = Some((rev, pic_hit.clone()));
+        }
+
+        // Delete key removes the selected picture.
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::Delete,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        crate::test_harness::frames(&mut h, 1);
+
+        let state = h.state().hwp_sessions.get(&doc_id).unwrap();
+        assert!(state.selected_picture.is_none(), "Delete must clear picture selection");
+        assert!(state.session.picture_bounds(&pic_hit.target, Some(0)).is_none(), "Delete key must remove selected picture");
+        assert!(state.is_dirty(), "deleting picture must mark HWP session dirty");
     }
 }

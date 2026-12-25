@@ -25,6 +25,18 @@ pub(crate) fn store(ctx: &egui::Context) -> Thumbnails<ThumbKey> {
 /// Paints the thumbnail of `key` in `rect`, asked for at the size it is painted: the store's
 /// placeholder or failure mark while the picture is not there, the sunken tile when it has none.
 pub(crate) fn paint(cx: &ContentPainterCx, rect: egui::Rect, store: &Thumbnails<ThumbKey>, source: &dyn ThumbSource<ThumbKey>, key: &ThumbKey) {
+    if matches!(key, ThumbKey::Template(id) if id == "hwp") {
+        cx.data_shapes([egui::Shape::rect_filled(rect, 2.0, egui::Color32::WHITE)]);
+        let font_size = (rect.width() * 0.24).clamp(14.0, 32.0);
+        cx.painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "HWP",
+            egui::FontId::proportional(font_size),
+            egui::Color32::from_rgb(56, 102, 198),
+        );
+        return;
+    }
     let request = ThumbRequest::for_cell(rect.width().max(rect.height()), cx.pixels_per_point());
     let state = store.state(cx.painter.ctx(), source, key, &request, Priority::VISIBLE);
     let paint = ThumbPaint::default().fit(ThumbFit::Cover).checker(false).paper(DataColor::new(egui::Color32::WHITE));

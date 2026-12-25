@@ -189,6 +189,77 @@ pub struct HwpFindMatch {
     pub wrapped: bool,
 }
 
+/// Structural address of an editable picture control in body text or inside a table cell/textbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HwpPictureTarget {
+    pub section_idx: usize,
+    pub parent_para_idx: usize,
+    pub control_idx: usize,
+    pub cell_path: Vec<HwpCellPathStep>,
+}
+
+impl HwpPictureTarget {
+    fn cell_path_tuples(&self) -> Vec<(usize, usize, usize)> {
+        self.cell_path.iter().map(|s| (s.control_index, s.cell_index, s.cell_para_index)).collect()
+    }
+}
+
+/// Selected or hit-tested picture with its page-local CSS-pixel bounding box and metadata.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HwpPictureHit {
+    pub target: HwpPictureTarget,
+    pub page_index: u32,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub width_hu: u32,
+    pub height_hu: u32,
+    pub horz_offset_hu: i32,
+    pub vert_offset_hu: i32,
+    pub treat_as_char: bool,
+    pub size_protect: bool,
+    pub locked: bool,
+}
+
+fn collect_render_tree_pictures(node: &rhwp::renderer::render_tree::RenderNode, out: &mut Vec<(HwpPictureTarget, f32, f32, f32, f32)>) {
+    if !node.visible || node.editor_only {
+        return;
+    }
+    if let rhwp::renderer::render_tree::RenderNodeType::Image(img) = &node.node_type
+        && img.fill_mode.is_none()
+        && img.header_footer_ref.is_none()
+        && let (Some(section_idx), Some(control_idx)) = (img.section_index, img.control_index)
+    {
+        let bx = node.bbox.x as f32;
+        let by = node.bbox.y as f32;
+        let bw = node.bbox.width as f32;
+        let bh = node.bbox.height as f32;
+        if bw > 0.0 && bh > 0.0 {
+            let target = if let Some(cc) = &img.cell_context {
+                (!cc.path.is_empty()).then(|| HwpPictureTarget {
+                    section_idx,
+                    parent_para_idx: cc.parent_para_index,
+                    control_idx,
+                    cell_path: cc
+                        .path
+                        .iter()
+                        .map(|s| HwpCellPathStep { control_index: s.control_index, cell_index: s.cell_index, cell_para_index: s.cell_para_index })
+                        .collect(),
+                })
+            } else {
+                img.para_index.map(|para_idx| HwpPictureTarget { section_idx, parent_para_idx: para_idx, control_idx, cell_path: Vec::new() })
+            };
+            if let Some(t) = target {
+                out.push((t, bx, by, bw, bh));
+            }
+        }
+    }
+    for child in &node.children {
+        collect_render_tree_pictures(child, out);
+    }
+}
+
 /// Sniff a supported raster image format extension (`png`, `jpg`, `gif`, `bmp`) from magic bytes.
 pub fn sniff_image_extension(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -873,6 +944,27 @@ fn delete_count_in_core(core: &mut rhwp::DocumentCore, cursor: &HwpCursor, offse
 }
 
 impl HwpSession {
+    /// Create a new blank HWP/HWPX document from `rhwp`'s built-in blank template.
+    pub fn new_blank(format: HwpFormat) -> Result<Self, HwpImportError> {
+        let mut core = rhwp::DocumentCore::new_empty();
+        core.create_blank_document_native().map_err(map_core_error)?;
+        Ok(Self {
+            core,
+            fontdb: shared_fontdb(),
+            embedded_font_data: Arc::from([]),
+            format,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            undo_coalesce: None,
+            last_edit_hint: HwpEditHint::default(),
+            deferred_pagination_cell: None,
+            pending_body_pagination: false,
+            last_known_cursor_rect: None,
+            dirty: false,
+            revision: 1,
+        })
+    }
+
     /// Parse an `.hwp` or `.hwpx` document into an interactive `HwpSession`.
     pub fn open(bytes: &[u8], password: Option<&str>, format_hint: Option<HwpFormat>) -> Result<Self, HwpImportError> {
         let core = match password {
@@ -2321,6 +2413,160 @@ impl HwpSession {
         })?;
         self.last_edit_hint = HwpEditHint { dirty_band: None, flow_changed: true, deferred_pagination: false };
         Ok((w_hu, h_hu))
+    }
+
+    // ─── Picture selection, geometry & deletion ────────────────────────────────
+
+    fn picture_props_for_target(&self, target: &HwpPictureTarget) -> Option<Value> {
+        let raw = if target.cell_path.is_empty() {
+            self.core.get_picture_properties_native(target.section_idx, target.parent_para_idx, target.control_idx).ok()?
+        } else {
+            let path_json = cell_path_to_json(&target.cell_path_tuples());
+            self.core.get_cell_picture_properties_by_path_native(target.section_idx, target.parent_para_idx, &path_json, target.control_idx).ok()?
+        };
+        serde_json::from_str(&raw).ok()
+    }
+
+    fn build_picture_hit(&self, page_index: u32, target: HwpPictureTarget, x: f32, y: f32, width: f32, height: f32) -> Option<HwpPictureHit> {
+        let props = self.picture_props_for_target(&target)?;
+        let width_hu = props.get("width").and_then(Value::as_u64).unwrap_or((f64::from(width) * 75.0).round().max(100.0) as u64) as u32;
+        let height_hu = props.get("height").and_then(Value::as_u64).unwrap_or((f64::from(height) * 75.0).round().max(100.0) as u64) as u32;
+        let horz_offset_hu = props.get("horzOffset").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let vert_offset_hu = props.get("vertOffset").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let treat_as_char = props.get("treatAsChar").and_then(Value::as_bool).unwrap_or(true);
+        let size_protect = props.get("sizeProtect").and_then(Value::as_bool).unwrap_or(false);
+        let locked = props.get("locked").and_then(Value::as_bool).unwrap_or(false);
+        Some(HwpPictureHit {
+            target,
+            page_index,
+            x,
+            y,
+            width,
+            height,
+            width_hu,
+            height_hu,
+            horz_offset_hu,
+            vert_offset_hu,
+            treat_as_char,
+            size_protect,
+            locked,
+        })
+    }
+
+    /// Hit-test rendered pictures on `page_index` at CSS-pixel coordinates `(x, y)`.
+    /// Iterates in reverse paint order so the topmost picture wins.
+    pub fn hit_test_picture(&self, page_index: u32, x: f32, y: f32) -> Option<HwpPictureHit> {
+        let tree = self.core.build_page_render_tree(page_index).ok()?;
+        let mut pics = Vec::new();
+        collect_render_tree_pictures(&tree.root, &mut pics);
+        for (target, bx, by, bw, bh) in pics.into_iter().rev() {
+            if x >= bx
+                && x <= bx + bw
+                && y >= by
+                && y <= by + bh
+                && let Some(hit) = self.build_picture_hit(page_index, target, bx, by, bw, bh)
+            {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    /// Refresh the page-local bounding box and properties of an already-targeted picture.
+    /// Searches `hint_page` first when provided, then scans remaining pages.
+    pub fn picture_bounds(&self, target: &HwpPictureTarget, hint_page: Option<u32>) -> Option<HwpPictureHit> {
+        let page_count = self.page_count();
+        let probe_page = |page_index: u32| -> Option<HwpPictureHit> {
+            let tree = self.core.build_page_render_tree(page_index).ok()?;
+            let mut pics = Vec::new();
+            collect_render_tree_pictures(&tree.root, &mut pics);
+            let (found_target, bx, by, bw, bh) = pics.into_iter().rev().find(|(t, _, _, _, _)| t == target)?;
+            self.build_picture_hit(page_index, found_target, bx, by, bw, bh)
+        };
+        if let Some(p) = hint_page
+            && p < page_count
+            && let Some(hit) = probe_page(p)
+        {
+            return Some(hit);
+        }
+        for page_index in 0..page_count {
+            if Some(page_index) == hint_page {
+                continue;
+            }
+            if let Some(hit) = probe_page(page_index) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    /// Resize and/or reposition a picture control (body or table cell/textbox) as one undoable step.
+    pub fn set_picture_geometry(
+        &mut self,
+        cursor: &mut HwpCursor,
+        target: &HwpPictureTarget,
+        width_hu: u32,
+        height_hu: u32,
+        horz_offset_hu: Option<i32>,
+        vert_offset_hu: Option<i32>,
+    ) -> Result<(), HwpImportError> {
+        self.flush_deferred_before_op();
+        let mut props = json!({
+            "width": width_hu.max(100),
+            "height": height_hu.max(100),
+        });
+        if let Some(obj) = props.as_object_mut() {
+            if let Some(h) = horz_offset_hu {
+                obj.insert("horzOffset".into(), json!(h));
+            }
+            if let Some(v) = vert_offset_hu {
+                obj.insert("vertOffset".into(), json!(v));
+            }
+        }
+        let props_json = props.to_string();
+        let saved = cursor.clone();
+        let target_clone = target.clone();
+        self.with_undo_snapshot("set_picture_geometry", saved, |core| {
+            let res = if target_clone.cell_path.is_empty() {
+                core.set_picture_properties_native(target_clone.section_idx, target_clone.parent_para_idx, target_clone.control_idx, &props_json)
+            } else {
+                let path_json = cell_path_to_json(&target_clone.cell_path_tuples());
+                core.set_cell_picture_properties_by_path_native(
+                    target_clone.section_idx,
+                    target_clone.parent_para_idx,
+                    &path_json,
+                    target_clone.control_idx,
+                    &props_json,
+                )
+            };
+            res.map(|_| ()).map_err(map_core_error)
+        })?;
+        self.last_edit_hint = HwpEditHint { dirty_band: None, flow_changed: true, deferred_pagination: false };
+        Ok(())
+    }
+
+    /// Delete a picture control (body or table cell/textbox) as one undoable step.
+    pub fn delete_picture(&mut self, cursor: &mut HwpCursor, target: &HwpPictureTarget) -> Result<(), HwpImportError> {
+        self.flush_deferred_before_op();
+        let saved = cursor.clone();
+        let target_clone = target.clone();
+        self.with_undo_snapshot("delete_picture", saved, |core| {
+            let res = if target_clone.cell_path.is_empty() {
+                core.delete_picture_control_native(target_clone.section_idx, target_clone.parent_para_idx, target_clone.control_idx)
+            } else {
+                let path_json = cell_path_to_json(&target_clone.cell_path_tuples());
+                core.delete_cell_picture_control_by_path_native(
+                    target_clone.section_idx,
+                    target_clone.parent_para_idx,
+                    &path_json,
+                    target_clone.control_idx,
+                )
+            };
+            res.map(|_| ()).map_err(map_core_error)
+        })?;
+        cursor.char_offset = cursor.char_offset.min(self.current_para_len(cursor));
+        self.last_edit_hint = HwpEditHint { dirty_band: None, flow_changed: true, deferred_pagination: false };
+        Ok(())
     }
 
     // ─── Find & Replace ────────────────────────────────────────────────────────

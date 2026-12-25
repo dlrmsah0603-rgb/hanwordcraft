@@ -709,6 +709,69 @@ fn insert_picture_scales_oversized_image_and_supports_cell_and_undo() {
 }
 
 #[test]
+fn picture_hit_test_resize_delete_and_undo() {
+    let find_pic = |session: &HwpSession, want_cell: bool, page_hint: u32| -> Option<HwpPictureHit> {
+        let pages = std::iter::once(page_hint).chain((0..session.page_count().min(3)).filter(|&p| p != page_hint));
+        for page in pages {
+            for y in (40..1080).step_by(20) {
+                for x in (40..760).step_by(20) {
+                    if let Some(hit) = session.hit_test_picture(page, x as f32, y as f32)
+                        && (!want_cell || !hit.target.cell_path.is_empty())
+                        && (want_cell || hit.target.cell_path.is_empty())
+                    {
+                        return Some(hit);
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    // Body picture: hit-test, resize, undo resize, delete, undo delete.
+    let bytes = fixture("blank2010.hwp");
+    let mut session = HwpSession::open(&bytes, None, Some(HwpFormat::Hwp)).unwrap();
+    let mut cursor = HwpCursor::default();
+    let png = make_test_png(240, 120);
+    let (w0, h0) = session.insert_picture(&mut cursor, &png, "png", "body-pic").unwrap();
+    let hit = find_pic(&session, false, 0).expect("inserted body picture must be hit-testable");
+    assert_eq!(hit.width_hu, w0);
+    assert_eq!(hit.height_hu, h0);
+
+    session.set_picture_geometry(&mut cursor, &hit.target, w0 / 2, h0 / 2, None, None).unwrap();
+    let resized = session.picture_bounds(&hit.target, Some(hit.page_index)).expect("resized body picture still found");
+    assert!(resized.width_hu < hit.width_hu && resized.height_hu < hit.height_hu, "picture dimensions should shrink after resize");
+
+    assert!(session.undo(&mut cursor));
+    let restored = session.picture_bounds(&hit.target, Some(hit.page_index)).expect("undone resize still found");
+    assert_eq!(restored.width_hu, w0);
+    assert_eq!(restored.height_hu, h0);
+
+    session.delete_picture(&mut cursor, &hit.target).unwrap();
+    assert!(session.picture_bounds(&hit.target, Some(hit.page_index)).is_none(), "deleted body picture must disappear");
+    assert!(session.undo(&mut cursor));
+    assert!(session.picture_bounds(&hit.target, Some(hit.page_index)).is_some(), "undo must restore deleted body picture");
+
+    // Table cell picture: hit-test, resize, delete, undo delete.
+    let cell_bytes = fixture("111exam_social.hwp");
+    let mut cell_session = HwpSession::open(&cell_bytes, None, Some(HwpFormat::Hwp)).unwrap();
+    let (cell_page, mut cell_cursor) = find_first_table_cell(&cell_session).expect("fixture should have a table cell");
+    let cell_png = make_test_png(120, 80);
+    let (cw0, ch0) = cell_session.insert_picture(&mut cell_cursor, &cell_png, "png", "cell-pic").unwrap();
+    let cell_hit = find_pic(&cell_session, true, cell_page).expect("inserted cell picture must be hit-testable with cell_path");
+    assert!(cell_hit.width_hu > 0 && cell_hit.height_hu > 0);
+    assert_eq!(cell_hit.width_hu, cw0);
+
+    cell_session.set_picture_geometry(&mut cell_cursor, &cell_hit.target, cw0 / 2, ch0 / 2, None, None).unwrap();
+    let cell_resized = cell_session.picture_bounds(&cell_hit.target, Some(cell_hit.page_index)).expect("resized cell picture still found");
+    assert!(cell_resized.width_hu < cell_hit.width_hu, "cell picture width should shrink after resize");
+
+    cell_session.delete_picture(&mut cell_cursor, &cell_hit.target).unwrap();
+    assert!(cell_session.picture_bounds(&cell_hit.target, Some(cell_hit.page_index)).is_none(), "deleted cell picture must disappear");
+    assert!(cell_session.undo(&mut cell_cursor));
+    assert!(cell_session.picture_bounds(&cell_hit.target, Some(cell_hit.page_index)).is_some(), "undo must restore deleted cell picture");
+}
+
+#[test]
 fn find_and_replace_across_body_and_table_cells() {
     let bytes = fixture("blank2010.hwp");
     let mut session = HwpSession::open(&bytes, None, Some(HwpFormat::Hwp)).unwrap();

@@ -743,6 +743,10 @@ pub(crate) fn window_cancel(app: &mut WordApp, ctx: &egui::Context) {
         }
         return;
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.is_hwp_mode() && crate::hwp_editor::clear_picture_selection_on_cancel(app, ctx) {
+        return;
+    }
     let _ = leave_full_screen(app, ctx, Key::Escape, Modifiers::NONE, false);
 }
 
