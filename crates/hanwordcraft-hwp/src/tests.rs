@@ -435,7 +435,8 @@ fn desktop_svg_omits_embedded_font_style_and_matches_band_pixels() {
         let mut max_channel_diff = 0u8;
         for (a, b) in band.rgba_premul.as_chunks::<4>().0.iter().zip(expected_slice.as_chunks::<4>().0) {
             let d = a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[2].abs_diff(b[2])).max(a[3].abs_diff(b[3]));
-            if d > 0 {
+            // Allow ±1/255 channel rounding from tiny_skia's translated band transform.
+            if d > 1 {
                 diff_pixels += 1;
                 max_channel_diff = max_channel_diff.max(d);
             }
