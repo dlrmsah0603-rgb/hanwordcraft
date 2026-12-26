@@ -114,7 +114,7 @@ fn hwp_session_opens_and_renders_page_rgba() {
         let page = session.render_page_rgba(0, 1.0).unwrap_or_else(|e| panic!("render {name}: {e}"));
         assert!(page.width_px > 0 && page.height_px > 0, "{name}: valid bitmap dims");
         assert_eq!(page.rgba_premul.len(), (page.width_px * page.height_px * 4) as usize);
-        let has_non_white = page.rgba_premul.chunks_exact(4).any(|px| px[0] < 250 || px[1] < 250 || px[2] < 250);
+        let has_non_white = page.rgba_premul.as_chunks::<4>().0.iter().any(|px| px[0] < 250 || px[1] < 250 || px[2] < 250);
         assert!(has_non_white, "{name}: rendered page should contain visible ink");
     }
 }
@@ -197,7 +197,7 @@ fn render_page_svg_and_rasterize_page_svg_produce_valid_bitmap() {
     assert!(timings.usvg_parse_ms >= 0.0 && timings.resvg_render_ms >= 0.0);
     assert!(page.width_px > 0 && page.height_px > 0);
     assert_eq!(page.rgba_premul.len(), (page.width_px * page.height_px * 4) as usize);
-    let has_non_white = page.rgba_premul.chunks_exact(4).any(|px| px[0] < 250 || px[1] < 250 || px[2] < 250);
+    let has_non_white = page.rgba_premul.as_chunks::<4>().0.iter().any(|px| px[0] < 250 || px[1] < 250 || px[2] < 250);
     assert!(has_non_white, "rasterized SVG page should contain visible ink");
 }
 
@@ -433,7 +433,7 @@ fn desktop_svg_omits_embedded_font_style_and_matches_band_pixels() {
         let expected_slice = &full_page.rgba_premul[start..end];
         let mut diff_pixels = 0usize;
         let mut max_channel_diff = 0u8;
-        for (a, b) in band.rgba_premul.chunks_exact(4).zip(expected_slice.chunks_exact(4)) {
+        for (a, b) in band.rgba_premul.as_chunks::<4>().0.iter().zip(expected_slice.as_chunks::<4>().0) {
             let d = a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[2].abs_diff(b[2])).max(a[3].abs_diff(b[3]));
             if d > 0 {
                 diff_pixels += 1;
@@ -467,7 +467,7 @@ fn skia_renders_full_page_and_patch_band_cleanly() {
         let (full, _) = rasterizer.render_page_timed(page_idx, &tree, 1.0).unwrap();
         assert!(full.width_px > 0 && full.height_px > 0);
         assert_eq!(full.rgba_premul.len(), (full.width_px * full.height_px * 4) as usize);
-        let has_ink = full.rgba_premul.chunks_exact(4).any(|px| px[0] < 250 || px[1] < 250 || px[2] < 250);
+        let has_ink = full.rgba_premul.as_chunks::<4>().0.iter().any(|px| px[0] < 250 || px[1] < 250 || px[2] < 250);
         assert!(has_ink, "{name} cell={in_cell}: Skia full page must contain visible ink");
 
         let rect = session.cursor_rect(&cursor).expect("cursor rect");
@@ -488,7 +488,7 @@ fn skia_renders_full_page_and_patch_band_cleanly() {
         let mut matched_px = 0usize;
         let mut full_ink_px = 0usize;
         let mut band_ink_px = 0usize;
-        for (a, b) in band.rgba_premul.chunks_exact(4).zip(expected_slice.chunks_exact(4)) {
+        for (a, b) in band.rgba_premul.as_chunks::<4>().0.iter().zip(expected_slice.as_chunks::<4>().0) {
             if a[0] < 245 || a[1] < 245 || a[2] < 245 {
                 band_ink_px += 1;
             }
