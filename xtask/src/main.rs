@@ -264,17 +264,37 @@ fn cmd_doctest() -> Result<(), String> {
     run(c, "cargo test --workspace --doc")
 }
 
+/// Check formatting for workspace packages only (`cargo fmt --all` also traverses local path
+/// dependencies such as the excluded `rhwp_original` checkout).
+fn cmd_fmt() -> Result<(), String> {
+    let mut meta = cargo();
+    meta.args(["metadata", "--no-deps", "--format-version", "1"]).stderr(Stdio::inherit());
+    let output = meta.output().map_err(|e| format!("failed to run cargo metadata: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("cargo metadata --no-deps failed with {}", output.status));
+    }
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|e| format!("invalid cargo metadata JSON: {e}"))?;
+    let packages = json["packages"].as_array().ok_or("cargo metadata missing `packages` array")?;
+    let mut c = cargo();
+    c.arg("fmt");
+    let mut count = 0usize;
+    for pkg in packages {
+        if let Some(name) = pkg["name"].as_str() {
+            c.arg("-p").arg(name);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Err("cargo metadata returned no workspace packages".into());
+    }
+    c.args(["--", "--check"]);
+    run(c, &format!("cargo fmt (-p x{count}) -- --check"))
+}
+
 fn cmd_ci() -> Result<(), String> {
     type Step = (&'static str, Box<dyn Fn() -> Result<(), String>>);
     let steps: Vec<Step> = vec![
-        (
-            "fmt",
-            Box::new(|| {
-                let mut c = cargo();
-                c.args(["fmt", "--all", "--", "--check"]);
-                run(c, "cargo fmt --all -- --check")
-            }),
-        ),
+        ("fmt", Box::new(cmd_fmt)),
         (
             "clippy",
             Box::new(|| {
