@@ -25,7 +25,7 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 REV_FILE="$REPO_ROOT/rhwp-original.rev"
 TARGET_DIR="$REPO_ROOT/rhwp_original"
-SPARSE_PATHS="src crates vendor assets ttfs saved"
+SPARSE_PATHS="src crates vendor assets ttfs saved tools bindings"
 
 if [ ! -f "$REV_FILE" ]; then
     echo "error: missing revision pin file: $REV_FILE" >&2

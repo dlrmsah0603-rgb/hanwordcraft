@@ -9,7 +9,7 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $revFile = Join-Path $repoRoot "rhwp-original.rev"
 $targetDir = Join-Path $repoRoot "rhwp_original"
-$sparsePaths = @("src", "crates", "vendor", "assets", "ttfs", "saved")
+$sparsePaths = @("src", "crates", "vendor", "assets", "ttfs", "saved", "tools", "bindings")
 
 if (-not (Test-Path $revFile)) {
     Write-Error "Missing revision pin file: $revFile"
