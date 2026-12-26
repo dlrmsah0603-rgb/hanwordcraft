@@ -357,7 +357,8 @@ fn the_community_button_off_hides_the_backstage_discord_link_too() {
         assert_eq!(h.query_by_label(DISCORD_TITLE_NAME).is_some(), show, "show {show}: the title bar's community button follows the setting");
         h.state_mut().run("ui.backstage", json!({"value": true})).unwrap();
         h.run_steps(2);
-        assert_eq!(h.query_by_label(DISCORD_LINK_NAME).is_some(), show, "show {show}: the File page's link honors the same setting");
+        // The upstream ArtCraft Discord link on the File page is intentionally hidden in HanWordCraft.
+        assert!(h.query_by_label(DISCORD_LINK_NAME).is_none(), "show {show}: the upstream File page link stays hidden in HanWordCraft");
     }
 }
 
@@ -386,7 +387,7 @@ fn start_screen_shows_file_home_and_esc_leaves_no_document() {
     let a = h.state_mut();
     assert!(!a.ui.backstage, "Esc leaves the Start screen");
     assert!(!a.has_document(), "for an empty window, not a blank document");
-    assert_eq!(a.window_title(), "WordCraft", "the window is titled with the app alone");
+    assert_eq!(a.window_title(), "HanWordCraft", "the window is titled with the app alone");
     // The ribbon's commands are off, but Help, the File tab and the settings work.
     for id in ["format.bold", "text.insert", "file.save", "file.saveAs", "file.print", "edit.paste", "insert.table", "ui.print"] {
         assert!(!enabled(&ctx, id), "{id} is off with no document");
