@@ -45,6 +45,7 @@ jobs:
       # The catalogs include CJK interface languages, so the UI tests need the suite's fonts, as in
       # the gate (same commit as ci.yml and release.yml).
       craft-fonts-ref: c1db6d1a8ed772191241c3d185e2104be84d8691
+      setup-command: sh scripts/setup-rhwp.sh
       # No nextest: the tests run with cargo test, as before.
       tools: ""
       # Its own cache, apart from ci.yml's gate, which builds the whole workspace.
@@ -55,7 +56,9 @@ jobs:
       # Clippy on its own leg beside the tests, off their critical path. fmt is platform-independent
       # and runs in ci.yml. The web app's wasm build, once: ci.yml's `cargo xtask wasm` checks the
       # library crates and ui-egui, not apps/wordcraft-web.
+      # gate.yml runs lint legs with caller-setup: "false", so setup-rhwp.sh must run here too.
       lint-command: |
+        sh scripts/setup-rhwp.sh
         cargo clippy -p wordcraft -p wordcraft-ui-egui --all-targets --locked -- -D warnings
         if [ "$RUNNER_OS" = macOS ]; then
           cargo check -p wordcraft-web --target wasm32-unknown-unknown --locked
