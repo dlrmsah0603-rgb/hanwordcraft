@@ -26,6 +26,7 @@ fn main() {
             std::process::exit(1);
         }
     };
+    println!("cargo:rerun-if-changed=../../assets/app-icon/hanwordcraft.ico");
     println!("cargo:rerun-if-changed=../../assets/app-icon/wordcraft.ico");
     println!("cargo:rerun-if-changed=../../assets/app-icon/wordcraft-nightly.ico");
     println!("cargo:rerun-if-env-changed=WORDCRAFT_REQUIRE_WINRES");
@@ -48,10 +49,10 @@ fn main() {
     }
     let mut res = winresource::WindowsResource::new();
     res.set_icon(build_channel::windows_icon_path(nightly))
-        .set("ProductName", if nightly { "WordCraft Nightly" } else { "WordCraft" })
-        .set("FileDescription", if nightly { "WordCraft Nightly word processor" } else { "WordCraft word processor" })
-        .set("CompanyName", "Learning Machines LLC")
-        .set("LegalCopyright", "Copyright (c) the WordCraft authors. MIT OR Apache-2.0.")
+        .set("ProductName", if nightly { "HanWordCraft Nightly" } else { "HanWordCraft" })
+        .set("FileDescription", if nightly { "HanWordCraft Nightly word processor" } else { "HanWordCraft word processor" })
+        .set("CompanyName", "HanWordCraft contributors")
+        .set("LegalCopyright", "Copyright (c) the WordCraft and HanWordCraft authors. MIT OR Apache-2.0.")
         .set("OriginalFilename", "hanwordcraft.exe")
         .set("InternalName", "hanwordcraft");
     if nightly {

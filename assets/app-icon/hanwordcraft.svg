@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- HanWordCraft app icon (dual H + W badges on document; original work derived from WordCraft placeholder; MIT OR Apache-2.0). -->
+  <rect width="512" height="512" rx="112" fill="#1E293B"/>
+  <path d="M126 88 H326 L386 148 V424 H126 Z" fill="#F8F5EE" stroke="#0F172A" stroke-width="14" stroke-linejoin="round"/>
+  <path d="M326 88 V148 H386" fill="#E2E8F0" stroke="#0F172A" stroke-width="14" stroke-linejoin="round"/>
+  <rect x="86" y="196" width="166" height="128" rx="28" fill="#099268" stroke="#0F172A" stroke-width="12"/>
+  <g fill="none" stroke="#FFFFFF" stroke-width="20" stroke-linecap="round" stroke-linejoin="round">
+    <line x1="142" y1="226" x2="142" y2="294"/>
+    <line x1="196" y1="226" x2="196" y2="294"/>
+    <line x1="142" y1="260" x2="196" y2="260"/>
+  </g>
+  <rect x="260" y="246" width="166" height="128" rx="28" fill="#3B5BDB" stroke="#0F172A" stroke-width="12"/>
+  <polyline points="298,278 318,342 343,292 368,342 388,278" fill="none" stroke="#FFFFFF" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
