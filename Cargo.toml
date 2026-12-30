@@ -28,7 +28,7 @@ wordcraft-fonts = { path = "crates/fonts" }
 wordcraft-layout = { path = "crates/layout" }
 wordcraft-docx = { path = "crates/docx" }
 wordcraft-docbin = { path = "crates/docbin" }
-hanwordcraft-hwp = { path = "crates/hanwordcraft-hwp" }
+hanwordcraft-hwp = { path = "crates/hanwordcraft-hwp", default-features = false }
 wordcraft-formats = { path = "crates/formats" }
 wordcraft-render = { path = "crates/render" }
 wordcraft-pdf = { path = "crates/pdf" }

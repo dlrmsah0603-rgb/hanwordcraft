@@ -704,13 +704,16 @@ impl WordApp {
     }
 
     /// These paths have readers but no writer, so an interactive save needs another format.
-    pub(super) fn legacy_word_path(&self) -> bool {
-        self.session
-            .path
-            .as_ref()
-            .and_then(|p| p.extension())
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("doc") || e.eq_ignore_ascii_case("dot"))
+    pub(crate) fn legacy_word_path(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        let hwp_native = self.is_hwp_mode();
+        #[cfg(target_arch = "wasm32")]
+        let hwp_native = false;
+        self.session.path.as_ref().and_then(|p| p.extension()).and_then(|e| e.to_str()).is_some_and(|e| {
+            e.eq_ignore_ascii_case("doc")
+                || e.eq_ignore_ascii_case("dot")
+                || (!hwp_native && (e.eq_ignore_ascii_case("hwp") || e.eq_ignore_ascii_case("hwpx")))
+        })
     }
 
     /// The name a browser Save or Export without a name uses. An export is named after the

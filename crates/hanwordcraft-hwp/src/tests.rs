@@ -105,6 +105,7 @@ fn bin_data_lookup_uses_one_based_position_before_storage_id() {
     assert_eq!(sparse.id, 0x000C, "out-of-range id falls back to matching storage_id");
 }
 
+#[cfg(feature = "native-session")]
 #[test]
 fn hwp_session_opens_and_renders_page_rgba() {
     for name in ["111exam_social.hwp", "s-hwpx-02.hwpx"] {
@@ -119,6 +120,7 @@ fn hwp_session_opens_and_renders_page_rgba() {
     }
 }
 
+#[cfg(feature = "native-session")]
 #[test]
 fn hwp_session_edit_undo_redo_and_export_roundtrip() {
     for (name, fmt) in [("blank2010.hwp", HwpFormat::Hwp), ("s-hwpx-02.hwpx", HwpFormat::Hwpx)] {
@@ -146,6 +148,7 @@ fn hwp_session_edit_undo_redo_and_export_roundtrip() {
     }
 }
 
+#[cfg(feature = "native-session")]
 #[test]
 fn hwp_session_export_pdf_produces_pdf_header() {
     let bytes = fixture("s-hwpx-02.hwpx");
@@ -154,6 +157,7 @@ fn hwp_session_export_pdf_produces_pdf_header() {
     assert!(pdf.starts_with(b"%PDF-"), "expected PDF header");
 }
 
+#[cfg(feature = "native-session")]
 #[test]
 fn failed_mutation_preserves_undo_redo_dirty_and_revision() {
     let bytes = fixture("blank2010.hwp");
@@ -187,6 +191,7 @@ fn failed_mutation_preserves_undo_redo_dirty_and_revision() {
     assert_eq!(invalid.char_offset, 3);
 }
 
+#[cfg(feature = "svg-raster")]
 #[test]
 fn render_page_svg_and_rasterize_page_svg_produce_valid_bitmap() {
     let bytes = fixture("111exam_social.hwp");
@@ -201,6 +206,7 @@ fn render_page_svg_and_rasterize_page_svg_produce_valid_bitmap() {
     assert!(has_non_white, "rasterized SVG page should contain visible ink");
 }
 
+#[cfg(feature = "native-session")]
 #[test]
 fn consecutive_typing_and_backspace_coalesce_undo_groups() {
     let bytes = fixture("blank2010.hwp");
@@ -246,6 +252,7 @@ fn consecutive_typing_and_backspace_coalesce_undo_groups() {
     assert_eq!(session.get_text_in_current_para(&cursor, 0, 32).unwrap_or_default(), "abcd");
 }
 
+#[cfg(feature = "native-session")]
 #[derive(Default)]
 struct BenchSample {
     edit_ms: f64,
@@ -257,6 +264,7 @@ struct BenchSample {
     total_ms: f64,
 }
 
+#[cfg(feature = "svg-raster")]
 fn bench_hash_svg(svg: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in svg.as_bytes() {
@@ -266,6 +274,7 @@ fn bench_hash_svg(svg: &str) -> u64 {
     hash
 }
 
+#[cfg(feature = "native-session")]
 fn find_first_table_cell(session: &HwpSession) -> Option<(u32, HwpCursor)> {
     let pages = session.page_count().min(3);
     for page in 0..pages {
@@ -282,6 +291,7 @@ fn find_first_table_cell(session: &HwpSession) -> Option<(u32, HwpCursor)> {
     None
 }
 
+#[cfg(feature = "native-session")]
 fn bench_summarize(label: &str, samples: &[BenchSample]) {
     if samples.is_empty() {
         println!("{label}: (no samples)");
@@ -307,13 +317,16 @@ fn bench_summarize(label: &str, samples: &[BenchSample]) {
     );
 }
 
+#[cfg(feature = "native-session")]
 #[derive(Clone, Copy)]
 enum BenchMode {
+    #[cfg(feature = "svg-raster")]
     FastPath,
     SkiaFull,
     SkiaPatch,
 }
 
+#[cfg(feature = "native-session")]
 fn run_typing_scenario(label: &str, fixture_name: &str, fmt: HwpFormat, in_cell: bool, scale: f32, mode: BenchMode) {
     let bytes = fixture(fixture_name);
     let mut session = HwpSession::open(&bytes, None, Some(fmt)).unwrap();
@@ -327,6 +340,7 @@ fn run_typing_scenario(label: &str, fixture_name: &str, fmt: HwpFormat, in_cell:
         (0u32, HwpCursor::default())
     };
     let page_idx = session.cursor_rect(&cursor).map_or(target_page, |r| r.page_index);
+    #[cfg(feature = "svg-raster")]
     let fontdb = session.fontdb();
     let skia = matches!(mode, BenchMode::SkiaFull | BenchMode::SkiaPatch).then(|| HwpSkiaRasterizer::new(&session.embedded_font_data()).unwrap());
     let warmup = 2usize;
@@ -341,7 +355,8 @@ fn run_typing_scenario(label: &str, fixture_name: &str, fmt: HwpFormat, in_cell:
         let hint = session.take_last_edit_hint();
         let t1 = std::time::Instant::now();
 
-        let (svg_len, svg_t2, hash_t3, timings, end_t4) = match mode {
+        let (svg_len, svg_t2, hash_t3, usvg_parse_ms, resvg_render_ms, end_t4) = match mode {
+            #[cfg(feature = "svg-raster")]
             BenchMode::FastPath => {
                 let band = hint.dirty_band.filter(|b| b.page_index == page_idx).map(|b| (b.y_min, b.y_max));
                 let svg = session.render_page_svg_desktop(page_idx, band).unwrap();
@@ -358,7 +373,7 @@ fn run_typing_scenario(label: &str, fixture_name: &str, fmt: HwpFormat, in_cell:
                     rasterize_page_svg_with_fontdb_timed(page_idx, &svg, scale, std::sync::Arc::clone(&fontdb)).unwrap().1
                 };
                 let t4 = std::time::Instant::now();
-                (svg.len(), t2, t3, timings, t4)
+                (svg.len(), t2, t3, timings.usvg_parse_ms, timings.resvg_render_ms, t4)
             }
             BenchMode::SkiaFull => {
                 let tree = session.build_page_layer_tree(page_idx).unwrap();
@@ -366,7 +381,7 @@ fn run_typing_scenario(label: &str, fixture_name: &str, fmt: HwpFormat, in_cell:
                 let rasterizer = skia.as_ref().expect("skia initialized");
                 let (_page, st) = rasterizer.render_page_timed(page_idx, &tree, scale).unwrap();
                 let t4 = std::time::Instant::now();
-                (0, t2, t2, RasterTimings { usvg_parse_ms: 0.0, resvg_render_ms: st.raster_ms }, t4)
+                (0, t2, t2, 0.0, st.raster_ms, t4)
             }
             BenchMode::SkiaPatch => {
                 let band = hint.dirty_band.filter(|b| b.page_index == page_idx).map(|b| (b.y_min, b.y_max));
@@ -379,7 +394,7 @@ fn run_typing_scenario(label: &str, fixture_name: &str, fmt: HwpFormat, in_cell:
                     rasterizer.render_page_timed(page_idx, &tree, scale).unwrap().1
                 };
                 let t4 = std::time::Instant::now();
-                (0, t2, t2, RasterTimings { usvg_parse_ms: 0.0, resvg_render_ms: st.raster_ms }, t4)
+                (0, t2, t2, 0.0, st.raster_ms, t4)
             }
         };
 
@@ -389,8 +404,8 @@ fn run_typing_scenario(label: &str, fixture_name: &str, fmt: HwpFormat, in_cell:
                 svg_ms: svg_t2.saturating_duration_since(t1).as_secs_f64() * 1000.0,
                 svg_bytes: svg_len,
                 hash_ms: hash_t3.saturating_duration_since(svg_t2).as_secs_f64() * 1000.0,
-                usvg_ms: timings.usvg_parse_ms,
-                resvg_ms: timings.resvg_render_ms,
+                usvg_ms: usvg_parse_ms,
+                resvg_ms: resvg_render_ms,
                 total_ms: end_t4.saturating_duration_since(t0).as_secs_f64() * 1000.0,
             });
         }
@@ -398,6 +413,7 @@ fn run_typing_scenario(label: &str, fixture_name: &str, fmt: HwpFormat, in_cell:
     bench_summarize(label, &samples);
 }
 
+#[cfg(feature = "svg-raster")]
 #[test]
 fn desktop_svg_omits_embedded_font_style_and_matches_band_pixels() {
     for (name, fmt, in_cell) in [
@@ -451,6 +467,7 @@ fn desktop_svg_omits_embedded_font_style_and_matches_band_pixels() {
     }
 }
 
+#[cfg(feature = "native-session")]
 #[test]
 fn skia_renders_full_page_and_patch_band_cleanly() {
     for (name, fmt, in_cell) in [
@@ -515,6 +532,7 @@ fn skia_renders_full_page_and_patch_band_cleanly() {
     }
 }
 
+#[cfg(feature = "native-session")]
 #[test]
 fn local_body_edit_produces_dirty_band_and_preserves_undo_redo() {
     for (name, fmt) in [("blank2010.hwp", HwpFormat::Hwp), ("pr360-edward.hwp", HwpFormat::Hwp)] {
@@ -546,6 +564,56 @@ fn local_body_edit_produces_dirty_band_and_preserves_undo_redo() {
     }
 }
 
+#[cfg(feature = "native-session")]
+#[test]
+fn local_edit_in_multiline_paragraph_updates_dirty_band_for_target_and_reflowed_lines() {
+    let bytes = fixture("blank2010.hwp");
+    let mut session = HwpSession::open(&bytes, None, Some(HwpFormat::Hwp)).unwrap();
+    let mut cursor = HwpCursor::default();
+    let text = "가나다라마바사아자차카타파하 ".repeat(18);
+    session.insert_text(&mut cursor, &text).unwrap();
+    let _ = session.take_last_edit_hint();
+
+    let start_cur = HwpCursor { section_idx: 0, para_idx: 0, char_offset: 0, cell: None };
+    let end_cur = HwpCursor { section_idx: 0, para_idx: 0, char_offset: session.current_para_len(&start_cur), cell: None };
+    let start_rect = session.cursor_rect(&start_cur).expect("start rect");
+    let end_rect = session.cursor_rect(&end_cur).expect("end rect");
+    assert!(end_rect.y > start_rect.y + start_rect.height, "expected wrapped multi-line paragraph: start={start_rect:?} end={end_rect:?}");
+
+    // Seed last_known_cursor_rect on line 1.
+    cursor = start_cur.clone();
+    session.insert_text(&mut cursor, "A").unwrap();
+    let _ = session.take_last_edit_hint();
+
+    // Jump to the final line of the same paragraph and edit.
+    let tail_offset = session.current_para_len(&start_cur);
+    cursor = HwpCursor { section_idx: 0, para_idx: 0, char_offset: tail_offset, cell: None };
+    let target_rect = session.cursor_rect(&cursor).expect("tail rect");
+    session.insert_text(&mut cursor, "Z").unwrap();
+    let tail_hint = session.take_last_edit_hint();
+    if let Some(band) = tail_hint.dirty_band {
+        assert_eq!(band.page_index, target_rect.page_index);
+        assert!(
+            band.y_min <= target_rect.y && band.y_max >= target_rect.y + target_rect.height,
+            "tail dirty band {band:?} must cover edited line {target_rect:?}"
+        );
+    }
+
+    // Jump back to line 1 and edit: band must cover through the last reflowed line.
+    cursor = HwpCursor { section_idx: 0, para_idx: 0, char_offset: 2, cell: None };
+    session.insert_text(&mut cursor, "W").unwrap();
+    let head_hint = session.take_last_edit_hint();
+    if let Some(band) = head_hint.dirty_band {
+        let new_end_cur = HwpCursor { section_idx: 0, para_idx: 0, char_offset: session.current_para_len(&start_cur), cell: None };
+        let new_end_rect = session.cursor_rect(&new_end_cur).expect("updated end rect");
+        assert!(
+            band.y_min <= start_rect.y && band.y_max >= new_end_rect.y + new_end_rect.height,
+            "head dirty band {band:?} must span from line 1 ({start_rect:?}) to end ({new_end_rect:?})"
+        );
+    }
+}
+
+#[cfg(feature = "native-session")]
 #[test]
 fn table_cell_deferred_pagination_flushes_cleanly_and_roundtrips() {
     let bytes = fixture("111exam_social.hwp");
@@ -568,6 +636,7 @@ fn table_cell_deferred_pagination_flushes_cleanly_and_roundtrips() {
 }
 
 /// Minimal valid 2x2 PNG image (or custom dimensions header for scaling tests).
+#[cfg(feature = "native-session")]
 fn make_test_png(width: u32, height: u32) -> Vec<u8> {
     let mut bytes = Vec::from([
         0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, // signature
@@ -581,6 +650,7 @@ fn make_test_png(width: u32, height: u32) -> Vec<u8> {
     bytes
 }
 
+#[cfg(feature = "native-session")]
 #[test]
 fn multi_paragraph_selection_copy_format_delete_and_undo() {
     let bytes = fixture("blank2010.hwp");
@@ -619,6 +689,7 @@ fn multi_paragraph_selection_copy_format_delete_and_undo() {
     assert_eq!(session.get_text_in_selection(&all_start2, &all_end2).as_deref(), Some("First line\nSecond line\nThird line"));
 }
 
+#[cfg(feature = "native-session")]
 #[test]
 fn same_cell_multi_paragraph_selection_and_delete() {
     let bytes = fixture("111exam_social.hwp");
@@ -650,6 +721,7 @@ fn same_cell_multi_paragraph_selection_and_delete() {
     assert_eq!(session.get_text_in_selection(&start_pos, &end_pos).as_deref(), Some("Alpha\nBeta"));
 }
 
+#[cfg(feature = "native-session")]
 #[test]
 fn table_row_and_column_insert_delete_and_undo() {
     let bytes = fixture("111exam_social.hwp");
@@ -687,6 +759,7 @@ fn table_row_and_column_insert_delete_and_undo() {
     assert!(session.delete_table_column(&mut cursor).is_err(), "last column deletion must be rejected");
 }
 
+#[cfg(feature = "native-session")]
 #[test]
 fn insert_picture_scales_oversized_image_and_supports_cell_and_undo() {
     let bytes = fixture("blank2010.hwp");
@@ -709,6 +782,7 @@ fn insert_picture_scales_oversized_image_and_supports_cell_and_undo() {
     assert!(ch_hu > 0);
 }
 
+#[cfg(feature = "native-session")]
 #[test]
 fn picture_hit_test_resize_delete_and_undo() {
     let find_pic = |session: &HwpSession, want_cell: bool, page_hint: u32| -> Option<HwpPictureHit> {
@@ -772,6 +846,7 @@ fn picture_hit_test_resize_delete_and_undo() {
     assert!(cell_session.picture_bounds(&cell_hit.target, Some(cell_hit.page_index)).is_some(), "undo must restore deleted cell picture");
 }
 
+#[cfg(feature = "native-session")]
 #[test]
 fn find_and_replace_across_body_and_table_cells() {
     let bytes = fixture("blank2010.hwp");
@@ -803,10 +878,17 @@ fn find_and_replace_across_body_and_table_cells() {
     assert_eq!(session.get_text_in_current_para(&origin, 0, 64).as_deref(), Some("Hi world hello HELLO"));
 }
 
+#[cfg(feature = "native-session")]
 #[test]
 #[ignore = "performance benchmark; run with --release -- --ignored --nocapture"]
 fn hwp_perf_benchmark_suite() {
-    for (mode_name, mode) in [("FAST_PATH_SVG", BenchMode::FastPath), ("SKIA_FULL", BenchMode::SkiaFull), ("SKIA_PATCH", BenchMode::SkiaPatch)] {
+    let modes = [
+        #[cfg(feature = "svg-raster")]
+        ("FAST_PATH_SVG", BenchMode::FastPath),
+        ("SKIA_FULL", BenchMode::SkiaFull),
+        ("SKIA_PATCH", BenchMode::SkiaPatch),
+    ];
+    for (mode_name, mode) in modes {
         println!("=== HWP PERF BENCHMARK ({mode_name}) ===");
         for scale in [1.0_f32, 2.0_f32] {
             run_typing_scenario(&format!("blank2010 body s={scale:.1}"), "blank2010.hwp", HwpFormat::Hwp, false, scale, mode);

@@ -3,7 +3,14 @@ name = "hanwordcraft-hwp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "WordCraft read-only adapter for Hangul documents (.hwp, .hwpx) backed by rhwp"
+description = "WordCraft adapter and native editing session for Hangul documents (.hwp, .hwpx) backed by rhwp"
+
+[features]
+default = ["native-session"]
+# Interactive native HWP/HWPX editing session and direct Skia page/band rasterizer (non-wasm32).
+native-session = ["rhwp/native-skia"]
+# Optional legacy SVG -> resvg/usvg rasterization path and system fontdb scanner (disabled by default).
+svg-raster = ["native-session", "dep:resvg"]
 
 [lints]
 workspace = true
@@ -12,9 +19,9 @@ workspace = true
 wordcraft-doc = { workspace = true }
 log = { workspace = true }
 thiserror = { workspace = true }
+resvg = { version = "0.47", optional = true, default-features = false, features = ["text", "raster-images"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-resvg = { version = "0.47", default-features = false, features = ["text", "raster-images"] }
-rhwp = { path = "../../rhwp_original", default-features = false, features = ["native-skia"] }
+rhwp = { path = "../../rhwp_original", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }

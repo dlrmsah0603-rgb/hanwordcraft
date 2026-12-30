@@ -163,9 +163,6 @@ pub(crate) enum AfterPick {
     /// document through Manage Sources (#2640).
     #[cfg(not(target_arch = "wasm32"))]
     Sources,
-    /// Native `.hwp` / `.hwpx` Save As target.
-    #[cfg(not(target_arch = "wasm32"))]
-    HwpSaveAs { document: u64 },
     /// Native `.hwp` / `.hwpx` Export PDF target.
     #[cfg(not(target_arch = "wasm32"))]
     HwpExportPdf { document: u64 },
@@ -607,7 +604,16 @@ impl WordApp {
                 if saved {
                     self.ui.backstage = false;
                     if let Some(ctx) = self.ctx.clone() {
-                        self.canvas.focus_page(&ctx);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let hwp = self.is_hwp_mode();
+                        #[cfg(target_arch = "wasm32")]
+                        let hwp = false;
+                        if hwp {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            self.refocus_active_hwp_canvas(&ctx);
+                        } else {
+                            self.canvas.focus_page(&ctx);
+                        }
                     }
                     self.clear_save_as_error();
                 }
@@ -632,8 +638,6 @@ impl WordApp {
                     AfterSave::Closing => self.continue_after_save(result, saved),
                 }
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            AfterPick::HwpSaveAs { document } => self.finish_hwp_save_as(document, picked),
             #[cfg(not(target_arch = "wasm32"))]
             AfterPick::HwpExportPdf { document } => self.finish_hwp_export_pdf(document, picked),
         }
@@ -719,6 +723,11 @@ impl WordApp {
 
     /// Ask where to save, save there, then do `after`.
     pub(crate) fn save_as(&mut self, after: AfterSave) -> Asked {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.is_hwp_mode() {
+            let req = self.hwp_save_as_request();
+            return self.ask_file(req, AfterPick::SaveAs { after, document: self.session.document_id() });
+        }
         let name = self.default_save_name();
         let mut req = PickRequest::save("document").file_name(name.clone()).save_as(true);
         req.filters = crate::save_types::save_filters(&name);

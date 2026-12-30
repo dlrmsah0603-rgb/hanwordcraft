@@ -2061,9 +2061,7 @@ impl WordApp {
     /// Attach or detach `HwpEditorState` immediately after `file.open` succeeds.
     pub(crate) fn attach_hwp_session_after_open(&mut self, params: &Value) {
         let doc_id = self.session.document_id();
-        let path_opt = params.get("path").and_then(Value::as_str).map(Path::new).or(self.session.path.as_deref());
-        let Some(path) = path_opt else {
-            self.hwp_sessions.remove(&doc_id);
+        let Some(path) = params.get("path").and_then(Value::as_str).map(Path::new) else {
             return;
         };
         if !is_hwp_path(path) {
@@ -2182,17 +2180,26 @@ impl WordApp {
             "para.alignJustify" => self.hwp_shortcut_align(doc_id, "justify"),
             _ => return None,
         };
-        if let Err(e) = &res {
-            self.status(e.clone());
+        match &res {
+            Ok(v) => self.note_file_on_disk(id, params, v),
+            Err(e) => self.status(e.clone()),
         }
         Some(res)
     }
 
-    /// Attach or detach `HwpEditorState` when `file.open` succeeds.
-    pub(crate) fn maybe_attach_hwp_after_command(&mut self, id: &str, params: &Value, ok: bool) {
-        if ok && id == "file.open" {
-            self.attach_hwp_session_after_open(params);
+    /// Attach or detach `HwpEditorState` when `file.open` opens a document fresh (never on
+    /// `alreadyOpen: true` or bare picker requests).
+    pub(crate) fn maybe_attach_hwp_after_command(&mut self, id: &str, params: &Value, result: Option<&Value>) {
+        if id != "file.open" {
+            return;
         }
+        let Some(v) = result else {
+            return;
+        };
+        if v.get("alreadyOpen").and_then(Value::as_bool) == Some(true) || params.get("path").and_then(Value::as_str).is_none() {
+            return;
+        }
+        self.attach_hwp_session_after_open(params);
     }
 
     fn hwp_undo_redo(&mut self, doc_id: u64, undo: bool) -> Result<Value, String> {
@@ -2537,37 +2544,87 @@ impl WordApp {
         Ok(json!({"ok": true}))
     }
 
+    /// Restore keyboard focus to the active native HWP canvas.
+    pub(crate) fn refocus_active_hwp_canvas(&self, ctx: &egui::Context) {
+        refocus_hwp_canvas(self, self.session.document_id(), ctx);
+    }
+
     fn hwp_save_command(&mut self, doc_id: u64, force_dialog: bool, params: &Value) -> Result<Value, String> {
+        let as_copy = params.get("copy").and_then(Value::as_bool) == Some(true);
         let explicit = params.get("path").and_then(Value::as_str).map(std::path::PathBuf::from);
+        if as_copy && explicit.is_none() {
+            return Err("`copy` needs a `path`: the copy has to go somewhere".into());
+        }
         let target = if force_dialog && explicit.is_none() { None } else { explicit.or_else(|| self.session.path.clone()) };
         let Some(path) = target else {
             self.hwp_save_as_dialog();
             return Ok(json!({"pending": "saveAs"}));
         };
-        self.write_hwp_to_path(doc_id, &path)
+        if let Some(target_fmt) = HwpFormat::from_path(&path) {
+            return self.write_hwp_to_path(doc_id, &path, target_fmt, as_copy);
+        }
+        let ext = path.extension().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
+        if ext == "pdf" {
+            return self.write_hwp_pdf_to_path(doc_id, &path);
+        }
+        if as_copy {
+            return self.write_hwp_converted_copy(doc_id, &path, params);
+        }
+        let ext_label = if ext.is_empty() { "unknown" } else { ext.as_str() };
+        Err(crate::i18n::fmt(tl!("Native HWP mode saves only .hwp and .hwpx files (use Export for .{ext})."), &[("ext", ext_label)]))
     }
 
-    fn write_hwp_to_path(&mut self, doc_id: u64, path: &Path) -> Result<Value, String> {
+    fn write_hwp_to_path(&mut self, doc_id: u64, path: &Path, target_fmt: HwpFormat, as_copy: bool) -> Result<Value, String> {
         let now = self.ctx.as_ref().map_or(0.0, |c| c.input(|i| i.time));
-        let target_fmt = HwpFormat::from_path(path);
         let bytes = {
             let Some(state) = self.hwp_sessions.get_mut(&doc_id) else {
                 return Err("No active HWP document".into());
             };
             state.flush_deferred_if_needed(now);
-            state.session.export_bytes(target_fmt).map_err(|e| e.to_string())?
+            state.session.export_bytes(Some(target_fmt)).map_err(|e| e.to_string())?
         };
         safe_write_path(path, &bytes).map_err(|e| format!("Failed to save {e}"))?;
-        if let Some(state) = self.hwp_sessions.get_mut(&doc_id) {
-            if let Some(fmt) = target_fmt {
-                state.session.set_format(fmt);
-            }
-            state.session.set_dirty(false);
+        if as_copy {
+            self.status(crate::i18n::fmt(tl!("Exported {path}"), &[("path", &path.to_string_lossy())]));
+            return Ok(json!({"exported": true, "copy": true, "path": path.to_string_lossy()}));
         }
-        self.session.dirty = false;
-        self.session.path = Some(path.to_path_buf());
+        if let Some(state) = self.hwp_sessions.get_mut(&doc_id) {
+            state.session.set_format(target_fmt);
+            state.session.set_dirty(false);
+            state.session.break_undo_group();
+        }
+        if doc_id == self.session.document_id() {
+            self.session.dirty = false;
+            self.session.path = Some(path.to_path_buf());
+        } else {
+            let path_buf = path.to_path_buf();
+            let _ = self.session.with_document(doc_id, |s| {
+                s.dirty = false;
+                s.path = Some(path_buf);
+            });
+        }
         self.status(crate::i18n::fmt(tl!("Saved {path}"), &[("path", &path.to_string_lossy())]));
         Ok(json!({"saved": true, "path": path.to_string_lossy()}))
+    }
+
+    fn write_hwp_converted_copy(&mut self, doc_id: u64, path: &Path, params: &Value) -> Result<Value, String> {
+        let now = self.ctx.as_ref().map_or(0.0, |c| c.input(|i| i.time));
+        let doc = {
+            let Some(state) = self.hwp_sessions.get_mut(&doc_id) else {
+                return Err("No active HWP document".into());
+            };
+            state.flush_deferred_if_needed(now);
+            state.session.to_wordcraft_doc().map_err(|e| e.to_string())?
+        };
+        let mut opts = wordcraft_engine::cmd::file::export_options(&self.session, params);
+        if path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+            && params.get("format").and_then(Value::as_str) == Some(wordcraft_engine::cmd::file::FORMAT_WORD_2003)
+        {
+            opts.word2003 = true;
+        }
+        wordcraft_engine::io::save_path_with(path, &doc, None, &opts)?;
+        self.status(crate::i18n::fmt(tl!("Exported {path}"), &[("path", &path.to_string_lossy())]));
+        Ok(json!({"exported": true, "copy": true, "path": path.to_string_lossy()}))
     }
 
     fn hwp_export_pdf_command(&mut self, doc_id: u64, params: &Value) -> Result<Value, String> {
@@ -2592,23 +2649,29 @@ impl WordApp {
         Ok(json!({"exported": true, "path": path.to_string_lossy()}))
     }
 
-    /// Open native Save As picker for the active `.hwp`/`.hwpx` document.
-    pub(crate) fn hwp_save_as_dialog(&mut self) {
+    /// Build the Save As picker request for the active `.hwp`/`.hwpx` document, placing the
+    /// document's own container format first.
+    pub(crate) fn hwp_save_as_request(&self) -> PickRequest {
         let doc_id = self.session.document_id();
-        let ext = self.hwp_sessions.get(&doc_id).map_or("hwpx", |s| s.session.format().ext()).to_string();
+        let format = self.hwp_sessions.get(&doc_id).map_or(HwpFormat::Hwpx, |s| s.session.format());
+        let ext = format.ext();
         let name = format!("{}.{ext}", self.title_stem());
-        let mut req = PickRequest::save("document")
-            .file_name(name)
-            .suggested_extension(ext)
-            .save_as(true)
-            .filter(tl!("HWPX Document"), &["hwpx"])
-            .filter(tl!("HWP Document"), &["hwp"]);
+        let mut req = PickRequest::save("document").file_name(name).suggested_extension(ext).save_as(true);
+        req = match format {
+            HwpFormat::Hwp => req.filter(tl!("HWP Document"), &["hwp"]).filter(tl!("HWPX Document"), &["hwpx"]),
+            HwpFormat::Hwpx => req.filter(tl!("HWPX Document"), &["hwpx"]).filter(tl!("HWP Document"), &["hwp"]),
+        };
         if let Some(dir) = self.session.path.as_deref().and_then(Path::parent)
             && !dir.as_os_str().is_empty()
         {
             req = req.directory(dir);
         }
-        let _ = self.ask_file(req, AfterPick::HwpSaveAs { document: doc_id });
+        req
+    }
+
+    /// Open native Save As picker for the active `.hwp`/`.hwpx` document.
+    pub(crate) fn hwp_save_as_dialog(&mut self) {
+        let _ = self.save_as(crate::file_dialogs::AfterSave::Nothing);
     }
 
     /// Open Export PDF picker for the active `.hwp`/`.hwpx` document.
@@ -2617,18 +2680,6 @@ impl WordApp {
         let name = format!("{}.pdf", self.title_stem());
         let req = PickRequest::save("export").file_name(name).suggested_extension("pdf").filter(tl!("PDF"), &["pdf"]);
         let _ = self.ask_file(req, AfterPick::HwpExportPdf { document: doc_id });
-    }
-
-    /// Complete `AfterPick::HwpSaveAs`.
-    pub(crate) fn finish_hwp_save_as(&mut self, document: u64, picked: Option<String>) -> Result<Value, String> {
-        let Some(path) = picked else {
-            return Ok(json!({"cancelled": true}));
-        };
-        let res = self.write_hwp_to_path(document, Path::new(&path));
-        if let Err(e) = &res {
-            self.status(e.clone());
-        }
-        res
     }
 
     /// Complete `AfterPick::HwpExportPdf`.
@@ -3235,5 +3286,132 @@ mod tests {
         assert!(state.selected_picture.is_none(), "Delete must clear picture selection");
         assert!(state.session.picture_bounds(&pic_hit.target, Some(0)).is_none(), "Delete key must remove selected picture");
         assert!(state.is_dirty(), "deleting picture must mark HWP session dirty");
+    }
+
+    #[test]
+    fn reopening_open_hwp_or_open_dialog_preserves_unsaved_edits() {
+        let path = hwp_fixture_path("blank2010.hwp");
+        let (mut app, doc_id) = open_hwp_app("blank2010.hwp");
+        {
+            let state = app.hwp_sessions.get_mut(&doc_id).unwrap();
+            state.session.insert_text(&mut state.cursor, "keep-me").unwrap();
+        }
+        app.session.dirty = true;
+
+        // Re-opening the same path returns alreadyOpen: true and must not reload or wipe edits.
+        let reopen = app.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(reopen.get("alreadyOpen").and_then(Value::as_bool), Some(true));
+        let state = app.hwp_sessions.get(&doc_id).unwrap();
+        assert!(state.is_dirty(), "alreadyOpen must preserve dirty state");
+        assert_eq!(state.session.get_text_in_current_para(&HwpCursor::default(), 0, 32).unwrap_or_default(), "keep-me");
+
+        // Invoking file.open with empty params (picker request) must also preserve the live HWP session.
+        let _ = app.run("file.open", json!({}));
+        let state = app.hwp_sessions.get(&doc_id).unwrap();
+        assert!(state.is_dirty(), "bare file.open must preserve dirty state");
+        assert_eq!(state.session.get_text_in_current_para(&HwpCursor::default(), 0, 32).unwrap_or_default(), "keep-me");
+    }
+
+    fn open_hwp_app_with_held_files(name: &str) -> (WordApp, u64, Arc<craft::host::ScriptedFiles>) {
+        let files = Arc::new(craft::host::ScriptedFiles::held());
+        let host = craft::host::Host::builder(craft::host::AppInfo { id: "wordcraft-test", name: "HanWordCraft", version: "0" })
+            .files(files.clone())
+            .build();
+        let path = hwp_fixture_path(name);
+        let mut app =
+            WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default()).with_host(Arc::new(host));
+        app.run("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+        assert!(app.is_hwp_mode(), "opening .hwp enters native HWP mode");
+        let doc_id = app.session.document_id();
+        (app, doc_id, files)
+    }
+
+    #[test]
+    fn untitled_hwp_save_as_uses_hwp_filters_completes_close_and_rejects_non_hwp_save() {
+        let files = Arc::new(craft::host::ScriptedFiles::held());
+        let host = craft::host::Host::builder(craft::host::AppInfo { id: "wordcraft-test", name: "HanWordCraft", version: "0" })
+            .files(files.clone())
+            .build();
+        let mut app =
+            WordApp::new(wordcraft_engine::Session::new(wordcraft_doc::Document::new()), crate::Services::default()).with_host(Arc::new(host));
+        app.new_hwp_document();
+        assert!(app.is_hwp_mode());
+        let doc_id = app.session.document_id();
+        {
+            let state = app.hwp_sessions.get_mut(&doc_id).unwrap();
+            state.session.insert_text(&mut state.cursor, "untitled-save").unwrap();
+        }
+        app.session.dirty = true;
+
+        let dir = TempDir::new("untitled-hwp-save");
+        let bad_docx = dir.0.join("wrong.docx");
+        assert!(app.run("file.save", json!({"path": bad_docx.to_string_lossy()})).is_err(), "non-copy save to .docx must fail");
+        assert!(!bad_docx.exists(), "rejected .docx save must not create a file");
+        assert!(app.is_hwp_dirty());
+
+        // Closing an untitled dirty HWP prompts Save Changes -> Save -> SaveAs(Closing) with HWP filters.
+        let target_hwp = dir.0.join("saved-on-close.hwp");
+        assert!(!app.close_requested());
+        let save_res = app.run("ui.saveChanges", json!({"answer": "save"})).unwrap();
+        assert_eq!(save_res.get("pending").and_then(Value::as_str), Some("saveAs"));
+        let req = files.requests().last().cloned().expect("Save As request must be sent to host");
+        assert_eq!(req.suggested_extension.as_deref(), Some("hwp"));
+        assert!(req.file_name.as_deref().is_some_and(|n| n.ends_with(".hwp")));
+        assert_eq!(req.filters.first().map(|f| f.extensions.as_slice()), Some(&["hwp".to_string()][..]));
+        assert_eq!(req.filters.get(1).map(|f| f.extensions.as_slice()), Some(&["hwpx".to_string()][..]));
+
+        files.answer(craft::host::Picked::Paths(vec![target_hwp.clone()]));
+        let finished = app.poll_file_dialog().expect("pending dialog answer").unwrap();
+        assert_eq!(finished.get("quit").and_then(Value::as_bool), Some(true));
+        assert!(!app.is_hwp_dirty());
+        assert!(app.quit_requested);
+
+        let reopened = HwpSession::open(&std::fs::read(&target_hwp).unwrap(), None, Some(HwpFormat::Hwp)).unwrap();
+        assert!(reopened.get_text_in_current_para(&HwpCursor::default(), 0, 64).unwrap_or_default().contains("untitled-save"));
+    }
+
+    #[test]
+    fn hwp_export_copy_writes_pdf_docx_and_hwp_without_mutating_open_path_or_dirty() {
+        let (mut app, doc_id) = open_hwp_app("blank2010.hwp");
+        let orig_path = app.session.path.clone();
+        {
+            let state = app.hwp_sessions.get_mut(&doc_id).unwrap();
+            state.session.insert_text(&mut state.cursor, "export-copy-text").unwrap();
+        }
+        app.session.dirty = true;
+
+        let dir = TempDir::new("hwp-export-copy");
+        let pdf_path = dir.0.join("copy.pdf");
+        let docx_path = dir.0.join("copy.docx");
+        let hwp_path = dir.0.join("copy.hwp");
+
+        app.run("file.saveAs", json!({"path": pdf_path.to_string_lossy(), "copy": true})).unwrap();
+        app.run("file.saveAs", json!({"path": docx_path.to_string_lossy(), "copy": true})).unwrap();
+        app.run("file.saveAs", json!({"path": hwp_path.to_string_lossy(), "copy": true})).unwrap();
+
+        assert!(std::fs::read(&pdf_path).unwrap().starts_with(b"%PDF-"), "PDF copy must start with %PDF-");
+        let docx_bytes = std::fs::read(&docx_path).unwrap();
+        let docx_doc = wordcraft_engine::io::open_bytes("copy.docx", &docx_bytes).expect("DOCX copy must be a valid Word package");
+        assert!(docx_doc.plain_text(wordcraft_doc::StoryRef::Body).contains("export-copy-text"), "DOCX copy must include edited text");
+        let hwp_reopened = HwpSession::open(&std::fs::read(&hwp_path).unwrap(), None, Some(HwpFormat::Hwp)).unwrap();
+        assert!(hwp_reopened.get_text_in_current_para(&HwpCursor::default(), 0, 64).unwrap_or_default().contains("export-copy-text"));
+
+        assert_eq!(app.session.path, orig_path, "export copy must not hijack open document path");
+        assert!(app.is_hwp_dirty(), "export copy must leave HWP document dirty");
+    }
+
+    #[test]
+    fn switching_to_standard_editor_marks_hwp_path_as_legacy_for_save_as() {
+        let (mut app, doc_id, files) = open_hwp_app_with_held_files("blank2010.hwp");
+        assert!(!app.legacy_word_path(), "native HWP mode saves .hwp directly");
+
+        switch_to_wordcraft_editor(&mut app, doc_id);
+        assert!(!app.is_hwp_mode());
+        assert!(app.legacy_word_path(), "converted .hwp document in Standard Editor must be treated as legacy read-only path");
+
+        let res = app.execute_user("file.save", json!({})).unwrap();
+        assert_eq!(res.get("pending").and_then(Value::as_str), Some("saveAs"));
+        let req = files.requests().last().cloned().expect("Save As request must be sent to host");
+        assert_eq!(req.filters.first().and_then(|f| f.extensions.first()).map(String::as_str), Some("docx"));
     }
 }

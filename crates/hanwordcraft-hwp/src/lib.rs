@@ -1,21 +1,24 @@
-//! WordCraft read-only adapter for Hangul documents (`.hwp`, `.hwpx`) backed by `rhwp`.
+//! WordCraft adapter and native editing session for Hangul documents (`.hwp`, `.hwpx`) backed by `rhwp`.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable))]
 
 #[cfg(not(target_arch = "wasm32"))]
 mod convert;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-session"))]
 mod session;
 #[cfg(not(target_arch = "wasm32"))]
 mod style;
 #[cfg(not(target_arch = "wasm32"))]
 mod units;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-session"))]
 pub use session::{
-    HwpCellPathStep, HwpCellTarget, HwpCharProps, HwpCursor, HwpCursorRect, HwpDirtyBand, HwpEditHint, HwpFindMatch, HwpFontDb, HwpFormat,
-    HwpPageLayerTree, HwpParaProps, HwpPictureHit, HwpPictureTarget, HwpSelectionRect, HwpSession, HwpSkiaRasterizer, HwpTableCellInfo,
-    RasterTimings, RenderedHwpBand, RenderedHwpPage, SkiaRasterTimings, hwp_perf_enabled, log_hwp_perf, normalize_selection,
-    rasterize_page_band_svg_timed, rasterize_page_svg, rasterize_page_svg_timed, rasterize_page_svg_with_fontdb_timed, sniff_image_extension,
+    HwpCellPathStep, HwpCellTarget, HwpCharProps, HwpCursor, HwpCursorRect, HwpDirtyBand, HwpEditHint, HwpFindMatch, HwpFormat, HwpPageLayerTree,
+    HwpParaProps, HwpPictureHit, HwpPictureTarget, HwpSelectionRect, HwpSession, HwpSkiaRasterizer, HwpTableCellInfo, RenderedHwpBand,
+    RenderedHwpPage, SkiaRasterTimings, hwp_perf_enabled, log_hwp_perf, normalize_selection, sniff_image_extension,
+};
+#[cfg(all(not(target_arch = "wasm32"), feature = "svg-raster"))]
+pub use session::{
+    HwpFontDb, RasterTimings, rasterize_page_band_svg_timed, rasterize_page_svg, rasterize_page_svg_timed, rasterize_page_svg_with_fontdb_timed,
 };
 
 /// Whether `path` has an `.hwp` or `.hwpx` extension (case-insensitive).

@@ -465,7 +465,7 @@ impl WordApp {
             self.sync_document();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.maybe_attach_hwp_after_command(id, &params, r.is_ok());
+        self.maybe_attach_hwp_after_command(id, &params, r.as_ref().ok());
         if let Ok(v) = &r {
             self.note_file_on_disk(id, &params, v);
         }
@@ -597,7 +597,7 @@ impl WordApp {
     }
 
     /// Which file on disk the document is in, after `file.save`, `file.saveAs` or `file.open`.
-    fn note_file_on_disk(&mut self, id: &str, params: &Value, v: &Value) {
+    pub(crate) fn note_file_on_disk(&mut self, id: &str, params: &Value, v: &Value) {
         // A save makes the file eligible for AutoSave without changing the document's switch choice.
         if matches!(id, "file.save" | "file.saveAs")
             && v.get("saved").and_then(Value::as_bool) == Some(true)
@@ -1421,10 +1421,15 @@ impl WordApp {
             "picture" => (PickRequest::open("picture"), file_dialogs::AfterPick::Picture),
             "recipients" => (Self::recipients_request(), file_dialogs::AfterPick::Recipients),
             "save" => {
-                // The same request as Browse…, with the save types of the name.
-                let name = self.default_save_name();
-                let mut request = PickRequest::save("document").file_name(name.clone()).save_as(true);
-                request.filters = crate::save_types::save_filters(&name);
+                // The same request as Browse…, with the save types of the active document mode.
+                let request = if self.is_hwp_mode() {
+                    self.hwp_save_as_request()
+                } else {
+                    let name = self.default_save_name();
+                    let mut request = PickRequest::save("document").file_name(name.clone()).save_as(true);
+                    request.filters = crate::save_types::save_filters(&name);
+                    request
+                };
                 (request, file_dialogs::AfterPick::SaveAs { after: file_dialogs::AfterSave::Nothing, document })
             }
             "export" => {

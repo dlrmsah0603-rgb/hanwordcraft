@@ -7,7 +7,9 @@
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+#[cfg(feature = "svg-raster")]
 use resvg::tiny_skia;
+#[cfg(feature = "svg-raster")]
 use resvg::usvg;
 use serde_json::{Value, json};
 
@@ -495,6 +497,7 @@ pub struct RenderedHwpPage {
 }
 
 /// Cached system font database shared across all SVG rasterizations.
+#[cfg(feature = "svg-raster")]
 fn shared_fontdb() -> Arc<usvg::fontdb::Database> {
     static DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     Arc::clone(DB.get_or_init(|| {
@@ -595,21 +598,34 @@ fn cell_key(cell: &HwpCellTarget, section_idx: usize) -> (usize, usize, usize, u
     (section_idx, cell.parent_para_idx, cell.control_idx, cell.cell_idx)
 }
 
-fn compute_dirty_band_from_rect(rect: Option<HwpCursorRect>, expected_page: Option<u32>, extra_pad: f32) -> Option<HwpDirtyBand> {
-    let r = rect?;
-    if let Some(page) = expected_page
-        && r.page_index != page
-    {
-        return None;
+fn compute_dirty_band_from_rects(rects: &[HwpCursorRect], expected_page: Option<u32>, extra_pad: f32) -> Option<HwpDirtyBand> {
+    let first = *rects.first()?;
+    let page = expected_page.unwrap_or(first.page_index);
+    let mut y_min = f32::INFINITY;
+    let mut y_max = f32::NEG_INFINITY;
+    let mut max_line_h = 14.0_f32;
+    for r in rects {
+        if r.page_index != page {
+            return None;
+        }
+        y_min = y_min.min(r.y);
+        y_max = y_max.max(r.y + r.height);
+        max_line_h = max_line_h.max(r.height);
     }
-    let line_h = r.height.max(14.0);
-    let pad = (line_h * 0.75).max(12.0) + extra_pad;
-    let y_min = (r.y - pad).max(0.0);
-    let y_max = r.y + r.height + pad;
-    Some(HwpDirtyBand { page_index: r.page_index, y_min, y_max })
+    let pad = (max_line_h * 0.75).max(12.0) + extra_pad;
+    Some(HwpDirtyBand { page_index: page, y_min: (y_min - pad).max(0.0), y_max: y_max + pad })
+}
+
+struct LocalEditOutcome {
+    meta: ParsedEditMeta,
+    used_body_local: bool,
+    used_cell_deferred: bool,
+    target_cell_key: Option<(usize, usize, usize, usize)>,
+    rect_before: Option<HwpCursorRect>,
 }
 
 /// Shared handle to a font database containing system fonts and any document-embedded fonts.
+#[cfg(feature = "svg-raster")]
 pub type HwpFontDb = Arc<usvg::fontdb::Database>;
 
 /// Immutable shared `rhwp` page layer tree suitable for sending to a background Skia worker.
@@ -776,6 +792,7 @@ pub struct RenderedHwpBand {
 /// Interactive `rhwp::DocumentCore` editing and rendering session.
 pub struct HwpSession {
     core: rhwp::DocumentCore,
+    #[cfg(feature = "svg-raster")]
     fontdb: Arc<usvg::fontdb::Database>,
     embedded_font_data: Arc<[Vec<u8>]>,
     format: HwpFormat,
@@ -791,6 +808,7 @@ pub struct HwpSession {
 }
 
 /// Sub-stage timings for pure-Rust SVG parsing and rasterization.
+#[cfg(feature = "svg-raster")]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RasterTimings {
     pub usvg_parse_ms: f64,
@@ -818,6 +836,7 @@ pub fn log_hwp_perf(msg: std::fmt::Arguments<'_>) {
 
 /// Rasterize an SVG page using the supplied `fontdb` into a premultiplied RGBA8 bitmap,
 /// returning separate `usvg` parse and `resvg` render timings.
+#[cfg(feature = "svg-raster")]
 pub fn rasterize_page_svg_with_fontdb_timed(
     page_index: u32,
     svg: &str,
@@ -854,6 +873,7 @@ pub fn rasterize_page_svg_with_fontdb_timed(
 
 /// Rasterize a horizontal logical band `[y_min_logical, y_max_logical]` of an SVG page
 /// using the exact pixel grid of [`rasterize_page_svg_with_fontdb_timed`].
+#[cfg(feature = "svg-raster")]
 pub fn rasterize_page_band_svg_timed(
     page_index: u32,
     svg: &str,
@@ -912,11 +932,13 @@ pub fn rasterize_page_band_svg_timed(
 
 /// Rasterize an SVG page (produced by [`HwpSession::render_page_svg`]) into a premultiplied RGBA8 bitmap,
 /// returning separate `usvg` parse and `resvg` render timings.
+#[cfg(feature = "svg-raster")]
 pub fn rasterize_page_svg_timed(page_index: u32, svg: &str, scale: f32) -> Result<(RenderedHwpPage, RasterTimings), HwpImportError> {
     rasterize_page_svg_with_fontdb_timed(page_index, svg, scale, shared_fontdb())
 }
 
 /// Rasterize an SVG page (produced by [`HwpSession::render_page_svg`]) into a premultiplied RGBA8 bitmap.
+#[cfg(feature = "svg-raster")]
 pub fn rasterize_page_svg(page_index: u32, svg: &str, scale: f32) -> Result<RenderedHwpPage, HwpImportError> {
     rasterize_page_svg_timed(page_index, svg, scale).map(|(page, _)| page)
 }
@@ -950,6 +972,7 @@ impl HwpSession {
         core.create_blank_document_native().map_err(map_core_error)?;
         Ok(Self {
             core,
+            #[cfg(feature = "svg-raster")]
             fontdb: shared_fontdb(),
             embedded_font_data: Arc::from([]),
             format,
@@ -975,6 +998,7 @@ impl HwpSession {
 
         let embedded_fonts = core.embedded_font_bytes_native();
         let embedded_font_data: Arc<[Vec<u8>]> = embedded_fonts.values().map(|bytes| bytes.to_vec()).collect::<Vec<_>>().into();
+        #[cfg(feature = "svg-raster")]
         let fontdb = if embedded_fonts.is_empty() {
             shared_fontdb()
         } else {
@@ -987,6 +1011,7 @@ impl HwpSession {
 
         Ok(Self {
             core,
+            #[cfg(feature = "svg-raster")]
             fontdb,
             embedded_font_data,
             format: detect_container_format(bytes, format_hint),
@@ -1003,6 +1028,7 @@ impl HwpSession {
     }
 
     /// Session-scoped font database with system fonts and any document-embedded fonts registered once.
+    #[cfg(feature = "svg-raster")]
     pub fn fontdb(&self) -> Arc<usvg::fontdb::Database> {
         Arc::clone(&self.fontdb)
     }
@@ -1060,13 +1086,67 @@ impl HwpSession {
 
     fn cached_or_query_cursor_rect(&mut self, cursor: &HwpCursor) -> Option<HwpCursorRect> {
         if let Some((cached_cur, rect)) = &self.last_known_cursor_rect
-            && cached_cur.same_paragraph(cursor)
+            && cached_cur == cursor
         {
             return Some(*rect);
         }
         let rect = self.cursor_rect(cursor)?;
         self.last_known_cursor_rect = Some((cursor.clone(), rect));
         Some(rect)
+    }
+
+    fn local_edit_dirty_band(
+        &mut self,
+        cursor: &HwpCursor,
+        rect_before: Option<HwpCursorRect>,
+        expected_page: Option<u32>,
+        extra_pad: f32,
+    ) -> Option<HwpDirtyBand> {
+        let before = rect_before?;
+        let after = self.cursor_rect(cursor)?;
+        self.last_known_cursor_rect = Some((cursor.clone(), after));
+        let para_len = self.current_para_len(cursor);
+        let mut rects = [before, after, after];
+        let count = if cursor.char_offset < para_len {
+            let mut end_cur = cursor.clone();
+            end_cur.char_offset = para_len;
+            rects[2] = self.cursor_rect(&end_cur)?;
+            3
+        } else {
+            2
+        };
+        compute_dirty_band_from_rects(&rects[..count], expected_page, extra_pad)
+    }
+
+    fn finish_local_edit_hint(&mut self, cursor: &HwpCursor, outcome: LocalEditOutcome) {
+        if outcome.used_body_local {
+            self.deferred_pagination_cell = None;
+            if !outcome.meta.flow_changed {
+                self.pending_body_pagination |= outcome.meta.document_pagination_pending;
+                let dirty_band = self.local_edit_dirty_band(cursor, outcome.rect_before, outcome.meta.affected_page_index, 4.0);
+                if dirty_band.is_none() {
+                    self.last_known_cursor_rect = None;
+                }
+                self.last_edit_hint =
+                    HwpEditHint { dirty_band, flow_changed: dirty_band.is_none(), deferred_pagination: self.pending_body_pagination };
+                return;
+            }
+        } else if outcome.used_cell_deferred {
+            if !outcome.meta.cell_flow_changed {
+                self.deferred_pagination_cell = outcome.target_cell_key;
+                let dirty_band = self.local_edit_dirty_band(cursor, outcome.rect_before, None, 8.0);
+                if dirty_band.is_none() {
+                    self.last_known_cursor_rect = None;
+                }
+                self.last_edit_hint = HwpEditHint { dirty_band, flow_changed: dirty_band.is_none(), deferred_pagination: true };
+                return;
+            }
+            let _ = self.core.flush_deferred_pagination();
+        }
+        self.deferred_pagination_cell = None;
+        self.pending_body_pagination = false;
+        self.last_known_cursor_rect = None;
+        self.last_edit_hint = HwpEditHint { dirty_band: None, flow_changed: true, deferred_pagination: false };
     }
 
     /// Resolve external linked images relative to `dir`.
@@ -1080,6 +1160,7 @@ impl HwpSession {
     /// End any active typing/deleting undo coalescing group so the next edit records a new snapshot.
     pub fn break_undo_group(&mut self) {
         self.undo_coalesce = None;
+        self.last_known_cursor_rect = None;
     }
 
     pub fn format(&self) -> HwpFormat {
@@ -1115,6 +1196,7 @@ impl HwpSession {
     }
 
     /// Render a 0-based page to SVG (via `rhwp`).
+    #[cfg(feature = "svg-raster")]
     pub fn render_page_svg(&self, page_index: u32) -> Result<String, HwpImportError> {
         self.core.render_page_svg_native(page_index).map_err(map_core_error)
     }
@@ -1122,6 +1204,7 @@ impl HwpSession {
     /// Render a 0-based page to SVG for native desktop rasterization: omits embedded base64
     /// `@font-face` data (registered once in [`Self::fontdb`]) and optionally culls paint ops
     /// outside `dirty_y_band`.
+    #[cfg(feature = "svg-raster")]
     pub fn render_page_svg_desktop(&self, page_index: u32, dirty_y_band: Option<(f32, f32)>) -> Result<String, HwpImportError> {
         let band = dirty_y_band.map(|(a, b)| (f64::from(a), f64::from(b)));
         self.core.render_page_svg_desktop_native(page_index, band).map_err(map_core_error)
@@ -1514,51 +1597,7 @@ impl HwpSession {
         let meta = parse_edit_meta(&raw);
         let fallback_offset = cursor.char_offset.saturating_add(char_count);
         cursor.char_offset = meta.char_offset.unwrap_or(fallback_offset);
-
-        if used_body_local {
-            self.deferred_pagination_cell = None;
-            if !meta.flow_changed {
-                self.pending_body_pagination |= meta.document_pagination_pending;
-                let dirty_band = compute_dirty_band_from_rect(rect_before, meta.affected_page_index, 4.0);
-                if let Some(r) = rect_before
-                    && dirty_band.is_some()
-                {
-                    self.last_known_cursor_rect = Some((cursor.clone(), r));
-                } else {
-                    self.last_known_cursor_rect = None;
-                }
-                self.last_edit_hint =
-                    HwpEditHint { dirty_band, flow_changed: dirty_band.is_none(), deferred_pagination: self.pending_body_pagination };
-            } else {
-                self.pending_body_pagination = false;
-                self.last_known_cursor_rect = None;
-                self.last_edit_hint = HwpEditHint { dirty_band: None, flow_changed: true, deferred_pagination: false };
-            }
-        } else if used_cell_deferred {
-            if meta.cell_flow_changed {
-                let _ = self.core.flush_deferred_pagination();
-                self.deferred_pagination_cell = None;
-                self.pending_body_pagination = false;
-                self.last_known_cursor_rect = None;
-                self.last_edit_hint = HwpEditHint { dirty_band: None, flow_changed: true, deferred_pagination: false };
-            } else {
-                self.deferred_pagination_cell = target_cell_key;
-                let dirty_band = compute_dirty_band_from_rect(rect_before, None, 8.0);
-                if let Some(r) = rect_before
-                    && dirty_band.is_some()
-                {
-                    self.last_known_cursor_rect = Some((cursor.clone(), r));
-                } else {
-                    self.last_known_cursor_rect = None;
-                }
-                self.last_edit_hint = HwpEditHint { dirty_band, flow_changed: dirty_band.is_none(), deferred_pagination: true };
-            }
-        } else {
-            self.deferred_pagination_cell = None;
-            self.pending_body_pagination = false;
-            self.last_known_cursor_rect = None;
-            self.last_edit_hint = HwpEditHint { dirty_band: None, flow_changed: true, deferred_pagination: false };
-        }
+        self.finish_local_edit_hint(cursor, LocalEditOutcome { meta, used_body_local, used_cell_deferred, target_cell_key, rect_before });
 
         if short_typing && !has_whitespace {
             self.undo_coalesce =
@@ -1630,50 +1669,7 @@ impl HwpSession {
         })?;
         cursor.char_offset = next_char_offset;
         let meta = parse_edit_meta(&raw);
-        if used_body_local {
-            self.deferred_pagination_cell = None;
-            if !meta.flow_changed {
-                self.pending_body_pagination |= meta.document_pagination_pending;
-                let dirty_band = compute_dirty_band_from_rect(rect_before, meta.affected_page_index, 4.0);
-                if let Some(r) = rect_before
-                    && dirty_band.is_some()
-                {
-                    self.last_known_cursor_rect = Some((cursor.clone(), r));
-                } else {
-                    self.last_known_cursor_rect = None;
-                }
-                self.last_edit_hint =
-                    HwpEditHint { dirty_band, flow_changed: dirty_band.is_none(), deferred_pagination: self.pending_body_pagination };
-            } else {
-                self.pending_body_pagination = false;
-                self.last_known_cursor_rect = None;
-                self.last_edit_hint = HwpEditHint { dirty_band: None, flow_changed: true, deferred_pagination: false };
-            }
-        } else if used_cell_deferred {
-            if meta.cell_flow_changed {
-                let _ = self.core.flush_deferred_pagination();
-                self.deferred_pagination_cell = None;
-                self.pending_body_pagination = false;
-                self.last_known_cursor_rect = None;
-                self.last_edit_hint = HwpEditHint { dirty_band: None, flow_changed: true, deferred_pagination: false };
-            } else {
-                self.deferred_pagination_cell = target_cell_key;
-                let dirty_band = compute_dirty_band_from_rect(rect_before, None, 8.0);
-                if let Some(r) = rect_before
-                    && dirty_band.is_some()
-                {
-                    self.last_known_cursor_rect = Some((cursor.clone(), r));
-                } else {
-                    self.last_known_cursor_rect = None;
-                }
-                self.last_edit_hint = HwpEditHint { dirty_band, flow_changed: dirty_band.is_none(), deferred_pagination: true };
-            }
-        } else {
-            self.deferred_pagination_cell = None;
-            self.pending_body_pagination = false;
-            self.last_known_cursor_rect = None;
-            self.last_edit_hint = HwpEditHint { dirty_band: None, flow_changed: true, deferred_pagination: false };
-        }
+        self.finish_local_edit_hint(cursor, LocalEditOutcome { meta, used_body_local, used_cell_deferred, target_cell_key, rect_before });
         self.undo_coalesce = Some(UndoCoalesceState { kind, expected_cursor: cursor.clone(), last_at: std::time::Instant::now() });
         Ok(())
     }
@@ -1971,8 +1967,7 @@ impl HwpSession {
 
     /// Convert the current edited `rhwp` state into a WordCraft `Document`.
     pub fn to_wordcraft_doc(&self) -> Result<wordcraft_doc::Document, HwpImportError> {
-        let bytes = self.export_bytes(None)?;
-        crate::read(&bytes)
+        Ok(crate::convert::convert_document(self.core.document()))
     }
 
     // ─── Multi-paragraph selection & operations ────────────────────────────────
