@@ -441,6 +441,10 @@ pub(crate) const EXPORT_WORD_2003: &str = "wordml2003";
 pub(crate) const EXPORT_FORMATS: &[(&str, &str)] = &[
     ("PDF document (*.pdf)", "pdf"),
     ("Word document (*.docx)", "docx"),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("Hangul document (*.hwpx)", "hwpx"),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("Hangul document (*.hwp)", "hwp"),
     ("Word XML Document (*.xml)", "xml"),
     ("Word 2003 XML Document (*.xml)", EXPORT_WORD_2003),
     ("OpenDocument Text (*.odt)", "odt"),

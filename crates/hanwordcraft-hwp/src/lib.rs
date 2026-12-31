@@ -3,6 +3,8 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod convert;
+#[cfg(not(target_arch = "wasm32"))]
+mod export;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-session"))]
 mod session;
 #[cfg(not(target_arch = "wasm32"))]
@@ -83,6 +85,28 @@ pub fn read_with_password_info(bytes: &[u8], password: Option<&str>) -> Result<(
 #[cfg(target_arch = "wasm32")]
 pub fn read_with_password_info(_bytes: &[u8], _password: Option<&str>) -> Result<(wordcraft_doc::Document, bool), HwpImportError> {
     Err(HwpImportError::Unsupported("HWP/HWPX import is not available in WebAssembly builds".into()))
+}
+
+/// Write a WordCraft `Document` to `.hwp` bytes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_hwp(doc: &wordcraft_doc::Document) -> Result<Vec<u8>, HwpImportError> {
+    export::write_hwp(doc)
+}
+
+/// Write a WordCraft `Document` to `.hwpx` bytes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_hwpx(doc: &wordcraft_doc::Document) -> Result<Vec<u8>, HwpImportError> {
+    export::write_hwpx(doc)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn write_hwp(_doc: &wordcraft_doc::Document) -> Result<Vec<u8>, HwpImportError> {
+    Err(HwpImportError::Unsupported("HWP export is not available in WebAssembly builds".into()))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn write_hwpx(_doc: &wordcraft_doc::Document) -> Result<Vec<u8>, HwpImportError> {
+    Err(HwpImportError::Unsupported("HWPX export is not available in WebAssembly builds".into()))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

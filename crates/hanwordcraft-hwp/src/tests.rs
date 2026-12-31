@@ -878,6 +878,143 @@ fn find_and_replace_across_body_and_table_cells() {
     assert_eq!(session.get_text_in_current_para(&origin, 0, 64).as_deref(), Some("Hi world hello HELLO"));
 }
 
+#[test]
+fn wordcraft_doc_exports_to_hwp_and_hwpx_and_roundtrips() {
+    use std::sync::Arc;
+    use wordcraft_doc::para::{InlineObject, OBJ};
+    use wordcraft_doc::props::{Align, CharProps, ParaProps, TextColor};
+    use wordcraft_doc::table::{Cell, Row, Table};
+    use wordcraft_doc::{Block, Document, Paragraph, Rgb, Run, para_block};
+
+    // Minimal valid 1x1 PNG.
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8, 0xCF,
+        0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    let mut doc = Document::new();
+    doc.media.insert("img1.png".to_string(), Arc::new(PNG_1X1.to_vec()));
+
+    let mut p1 = Paragraph::new();
+    p1.props = ParaProps { align: Some(Align::Center), ..ParaProps::default() };
+    p1.text = "안녕하세요 Word to HWP".to_string();
+    p1.runs = vec![
+        Run {
+            len: "안녕하세요 ".len(),
+            props: CharProps { bold: Some(true), size: Some(14.0), color: Some(TextColor::Rgb(Rgb(0x11, 0x22, 0x33))), ..CharProps::default() },
+        },
+        Run { len: "Word to HWP".len(), props: CharProps::default() },
+    ];
+
+    let mut p_img = Paragraph::new();
+    p_img.text = OBJ.to_string();
+    p_img.objects = vec![InlineObject::Image {
+        media: "img1.png".to_string(),
+        w: 48.0,
+        h: 48.0,
+        alt: String::new(),
+        float: Default::default(),
+        crop: [0.0; 4],
+        fx: Default::default(),
+        ole: None,
+    }];
+
+    let cell_a = Cell { blocks: vec![para_block(Paragraph::with_text("Cell A", CharProps::default()))], ..Cell::default() };
+    let cell_b = Cell { blocks: vec![para_block(Paragraph::with_text("Cell B", CharProps::default()))], ..Cell::default() };
+    let row = Row { cells: vec![cell_a, cell_b], ..Row::default() };
+    let tbl = Table { grid: vec![120.0, 120.0], rows: vec![row], ..Table::default() };
+
+    doc.body = vec![para_block(p1), para_block(p_img), Arc::new(Block::Table(tbl))];
+    doc.last_section.landscape = false;
+
+    // Also verify style resolution (Title 28pt), list numbering, and table styles survive export.
+    let mut styled_doc = Document::new();
+    let num_id = std::sync::Arc::make_mut(&mut styled_doc.numbering).add_list(wordcraft_doc::numbering::ListKind::Bullet);
+    let mut p_title = Paragraph::with_text("Studio Title", CharProps::default());
+    p_title.props.style = Some("Title".to_string());
+    let mut p_item = Paragraph::with_text("First item", CharProps::default());
+    p_item.props.numbering = Some(wordcraft_doc::props::NumRef { num: num_id, level: 0 });
+    styled_doc.parts.insert(
+        1,
+        wordcraft_doc::Part {
+            kind: wordcraft_doc::PartKind::Header,
+            blocks: vec![para_block(Paragraph::with_text("Running Header", CharProps::default()))],
+            body: Default::default(),
+        },
+    );
+    styled_doc.last_section.headers.default = Some(1);
+    styled_doc.body = vec![para_block(p_title), para_block(p_item)];
+
+    for (label, bytes) in [("hwp", crate::write_hwp(&styled_doc).unwrap()), ("hwpx", crate::write_hwpx(&styled_doc).unwrap())] {
+        let reopened = crate::read(&bytes).unwrap_or_else(|e| panic!("failed to re-read styled {label}: {e}"));
+        let text = reopened.plain_text(wordcraft_doc::StoryRef::Body);
+        assert!(text.contains("Studio Title"), "{label} must not truncate first paragraph when header is attached, got: {text:?}");
+        assert!(text.contains("• First item"), "{label} must emit resolved list label, got: {text:?}");
+        let max_size = reopened
+            .body
+            .iter()
+            .filter_map(|b| match b.as_ref() {
+                Block::Para(p) => p.runs.iter().filter_map(|r| r.props.size).reduce(f32::max),
+                _ => None,
+            })
+            .fold(0.0_f32, f32::max);
+        assert!(max_size >= 20.0, "{label} must preserve resolved Title font size (>= 20pt), got: {max_size}");
+    }
+
+    // Repeated Word → HWPX → Word round-trips must not drift line spacing or add blocks.
+    let mut rt = Document::new();
+    let mut p_spaced = Paragraph::with_text("Line spacing stability test", CharProps::default());
+    p_spaced.props.line_spacing = Some(wordcraft_doc::props::LineSpacing::Multiple(1.15));
+    p_spaced.props.space_after = Some(8.0);
+    rt.body = vec![para_block(p_spaced)];
+    let mut cur = rt;
+    for step in 0..3 {
+        let hwpx = crate::write_hwpx(&cur).unwrap();
+        cur = crate::read(&hwpx).unwrap();
+        assert_eq!(cur.body.len(), 1, "round-trip {step} must not add extra blocks");
+        if let Block::Para(p) = cur.body[0].as_ref() {
+            match p.props.line_spacing {
+                Some(wordcraft_doc::props::LineSpacing::Multiple(m)) => {
+                    assert!((m - 1.15).abs() < 0.02, "round-trip {step} drifted line spacing to {m}");
+                }
+                other => panic!("round-trip {step} unexpected line_spacing: {other:?}"),
+            }
+            assert!((p.props.space_after.unwrap_or(0.0) - 8.0).abs() < 0.5, "round-trip {step} drifted space_after: {:?}", p.props.space_after);
+        } else {
+            panic!("expected paragraph");
+        }
+    }
+
+    for (label, bytes) in [("hwp", crate::write_hwp(&doc).unwrap()), ("hwpx", crate::write_hwpx(&doc).unwrap())] {
+        assert!(!bytes.is_empty(), "{label} output must not be empty");
+        assert!(crate::is_hwp_family(&bytes), "{label} output must have valid HWP/HWPX signature");
+        let reopened = crate::read(&bytes).unwrap_or_else(|e| panic!("failed to re-read exported {label}: {e}"));
+        let text = reopened.plain_text(wordcraft_doc::StoryRef::Body);
+        assert!(text.contains("안녕하세요"), "{label} must preserve Korean text, got: {text:?}");
+        assert!(text.contains("Word to HWP"), "{label} must preserve ASCII text, got: {text:?}");
+        assert!(text.contains("Cell A") && text.contains("Cell B"), "{label} must preserve table cells, got: {text:?}");
+        assert!(
+            !reopened.media.is_empty(),
+            "{label} must preserve embedded image (missing={:?}, body_objs={:?})",
+            reopened.missing_pictures,
+            reopened
+                .body
+                .iter()
+                .filter_map(|b| match b.as_ref() {
+                    Block::Para(p) => Some((p.text.clone(), p.objects.len())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        );
+        let has_bold = reopened.body.iter().any(|b| match b.as_ref() {
+            Block::Para(p) => p.runs.iter().any(|r| r.props.bold == Some(true)),
+            _ => false,
+        });
+        assert!(has_bold, "{label} must preserve bold formatting");
+    }
+}
+
 #[cfg(feature = "native-session")]
 #[test]
 #[ignore = "performance benchmark; run with --release -- --ignored --nocapture"]

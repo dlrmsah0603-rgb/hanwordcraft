@@ -89,6 +89,10 @@ pub fn save(ext: &str, doc: &Document, opts: &crate::io::ExportOptions) -> Optio
         return Some(bytes.map_err(|e| e.to_string()));
     }
     match ext {
+        #[cfg(not(target_arch = "wasm32"))]
+        "hwp" => Some(hanwordcraft_hwp::write_hwp(doc).map_err(|e| e.to_string())),
+        #[cfg(not(target_arch = "wasm32"))]
+        "hwpx" => Some(hanwordcraft_hwp::write_hwpx(doc).map_err(|e| e.to_string())),
         "xml" if opts.word2003 => Some(wordcraft_docx::write_wordml2003(doc).map_err(|e| e.to_string())),
         "xml" => Some(wordcraft_docx::write_flat(doc).map_err(|e| e.to_string())),
         "png" => Some(render_png(doc, 0, 2.0, opts)),
