@@ -47,6 +47,8 @@ fn gate(app: &WordApp, id: &str) -> (bool, Option<&'static str>) {
         None if id == "ui.crop" => (crate::crop::can_toggle(app), None),
         // While the mode is on the button stays live, so it can always turn the mode off.
         None if id == "ui.highlighter" => (app.canvas.highlighter.is_some() || command_enabled(app, "format.highlight"), None),
+        #[cfg(not(target_arch = "wasm32"))]
+        None if id == "ui.switchToHwp" => (app.has_document() && !app.is_hwp_mode(), None),
         None => (id.starts_with("ui."), None),
     }
 }
@@ -62,6 +64,8 @@ const GATED_UI_COMMANDS: &[(&str, &str)] = &[
     ("ui.crop", "Crop"),
     ("ui.linkTextBox", "Link Text Box"),
     ("ui.highlighter", "Text Highlight Color"),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("ui.switchToHwp", "HWP Editor"),
     ("ui.citations.provider", "Zotero"),
     ("ui.zotero.addEditCitation", "Add/Edit Citation"),
     ("ui.zotero.addNote", "Add Note"),

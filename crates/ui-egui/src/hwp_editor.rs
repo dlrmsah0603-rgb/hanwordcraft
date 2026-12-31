@@ -1116,6 +1116,37 @@ fn switch_to_wordcraft_editor(app: &mut WordApp, doc_id: u64) {
     }
 }
 
+impl WordApp {
+    /// Convert the current WordCraft document in memory to HWPX and enter native HWP editing mode.
+    pub(crate) fn switch_to_hwp_editor(&mut self) -> Result<Value, String> {
+        if self.is_hwp_mode() {
+            return Ok(json!({"hwp": true}));
+        }
+        let doc_id = self.session.document_id();
+        let bytes = hanwordcraft_hwp::write_hwpx(&self.session.doc).map_err(|e| {
+            let msg = format!("HWP conversion failed: {e}");
+            self.status(msg.clone());
+            msg
+        })?;
+        let session = HwpSession::open(&bytes, None, Some(HwpFormat::Hwpx)).map_err(|e| {
+            let msg = format!("HWP open failed: {e}");
+            self.status(msg.clone());
+            msg
+        })?;
+        let was_non_hwp_path = self.session.path.as_deref().is_some_and(|p| !hanwordcraft_hwp::is_hwp_path(p));
+        if was_non_hwp_path {
+            self.session.path = None;
+        }
+        self.hwp_sessions.insert(doc_id, HwpEditorState::new(session));
+        self.ui.backstage = false;
+        if let Some(ctx) = self.ctx.clone() {
+            self.refocus_active_hwp_canvas(&ctx);
+        }
+        self.status(tl!("Switched to HWP editor"));
+        Ok(json!({"hwp": true}))
+    }
+}
+
 /// Clear any active HWP picture selection/drag when window Escape/Cancel fires.
 pub(crate) fn clear_picture_selection_on_cancel(app: &mut WordApp, ctx: &egui::Context) -> bool {
     let doc_id = app.session.document_id();
@@ -2190,16 +2221,25 @@ impl WordApp {
     /// Attach or detach `HwpEditorState` when `file.open` opens a document fresh (never on
     /// `alreadyOpen: true` or bare picker requests).
     pub(crate) fn maybe_attach_hwp_after_command(&mut self, id: &str, params: &Value, result: Option<&Value>) {
-        if id != "file.open" {
-            return;
-        }
         let Some(v) = result else {
             return;
         };
-        if v.get("alreadyOpen").and_then(Value::as_bool) == Some(true) || params.get("path").and_then(Value::as_str).is_none() {
+        if id == "file.open" {
+            if v.get("alreadyOpen").and_then(Value::as_bool) == Some(true) || params.get("path").and_then(Value::as_str).is_none() {
+                return;
+            }
+            self.attach_hwp_session_after_open(params);
             return;
         }
-        self.attach_hwp_session_after_open(params);
+        if matches!(id, "file.save" | "file.saveAs")
+            && params.get("copy").and_then(Value::as_bool) != Some(true)
+            && v.get("saved").and_then(Value::as_bool) == Some(true)
+            && !self.is_hwp_mode()
+            && let Some(path) = v.get("path").and_then(Value::as_str).or_else(|| params.get("path").and_then(Value::as_str))
+            && hanwordcraft_hwp::is_hwp_path(std::path::Path::new(path))
+        {
+            self.attach_hwp_session_after_open(&json!({"path": path}));
+        }
     }
 
     fn hwp_undo_redo(&mut self, doc_id: u64, undo: bool) -> Result<Value, String> {
@@ -3413,5 +3453,39 @@ mod tests {
         assert_eq!(res.get("pending").and_then(Value::as_str), Some("saveAs"));
         let req = files.requests().last().cloned().expect("Save As request must be sent to host");
         assert_eq!(req.filters.first().and_then(|f| f.extensions.first()).map(String::as_str), Some("docx"));
+    }
+
+    #[test]
+    fn saving_word_doc_as_hwpx_switches_to_native_hwp_mode() {
+        let dir = std::env::temp_dir().join(format!("hanwordcraft-word-to-hwpx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hwpx_path = dir.join("converted.hwpx");
+
+        let session = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Converted from Word"));
+        let mut app = WordApp::new(session, crate::Services::default());
+        assert!(!app.is_hwp_mode());
+
+        let res = app.execute_user("file.saveAs", json!({"path": hwpx_path})).unwrap();
+        assert_eq!(res.get("saved").and_then(Value::as_bool), Some(true));
+        assert!(app.is_hwp_mode(), "saving a Word doc as .hwpx must enter native HWP editing mode");
+        assert!(hwpx_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_to_hwp_command_converts_in_memory_without_saving() {
+        let session = wordcraft_engine::Session::new(wordcraft_doc::Document::from_text("Instant HWP switch"));
+        let mut app = WordApp::new(session, crate::Services::default());
+        assert!(!app.is_hwp_mode());
+        assert!(app.command_enabled("ui.switchToHwp"));
+
+        let res = app.run("ui.switchToHwp", json!({})).unwrap();
+        assert_eq!(res.get("hwp").and_then(Value::as_bool), Some(true));
+        assert!(app.is_hwp_mode());
+        assert!(app.session.path.is_none());
+        let doc_id = app.session.document_id();
+        let text = app.hwp_sessions[&doc_id].session.get_text_in_current_para(&HwpCursor::default(), 0, 64).unwrap_or_default();
+        assert!(text.contains("Instant HWP switch"), "unexpected HWP text: {text:?}");
     }
 }

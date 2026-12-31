@@ -915,6 +915,8 @@ impl WordApp {
                 }
                 json!({})
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            "ui.switchToHwp" => return Some(self.switch_to_hwp_editor()),
             "ui.changePicture" => {
                 let Some(media) = self.selected_picture_media() else {
                     return Some(Err("select a picture first".into()));
