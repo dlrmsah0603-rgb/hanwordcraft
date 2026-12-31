@@ -10093,6 +10093,7 @@ dependencies = [
  "wordcraft-doc",
  "wordcraft-engine",
  "wordcraft-fonts",
+ "wordcraft-formats",
  "wordcraft-geom",
  "wordcraft-layout",
  "wordcraft-render",
@@ -10105,6 +10106,7 @@ name = "wordcraft-validate"
 version = "0.22.0"
 dependencies = [
  "cfb 0.15.0",
+ "chrono",
  "craft-cfb",
  "craft-image-codecs",
  "craft-tiff",
@@ -10114,6 +10116,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "zip 3.0.0",
 ]
 
